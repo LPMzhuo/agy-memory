@@ -30,18 +30,23 @@ use crate::state_db::{SessionRow, parse_utc_timestamp};
 
 /// Sessions modified more recently than this are considered still active.
 pub const MIN_IDLE_SECS: f64 = 120.0;
-/// Default character budget for a rendered Phase 1 session transcript (~35k tokens).
-pub const DEFAULT_PHASE1_MAX_CHARS: usize = 120_000;
-/// Max characters retained for a single successful tool output (~2k tokens, matching Codex).
-pub const TOOL_OUTPUT_MAX_CHARS: usize = 8_000;
-/// Max characters for any single rendered evidence row (matching Codex `MAX_ROW_BYTES`).
-pub const MAX_ROW_CHARS: usize = 10_000;
+/// Default UTF-8 byte budget for a rendered Phase 1 session transcript
+/// (fits inside one `read_file` 46,080-byte / 800-line window with prompt framing).
+pub const DEFAULT_PHASE1_MAX_CHARS: usize = crate::config::DEFAULT_PHASE1_MAX_CHARS;
+/// Default rendered line ceiling per Phase 1 transcript so staged files stay <= 760 lines.
+pub const DEFAULT_PHASE1_MAX_LINES: usize = 720;
+/// Max characters retained for a single successful tool output (~1k tokens).
+pub const TOOL_OUTPUT_MAX_CHARS: usize = 4_000;
+/// Max lines retained for a single successful tool output so one tool call cannot starve the line budget.
+pub const TOOL_OUTPUT_MAX_LINES: usize = 120;
+/// Max characters for any single rendered evidence row.
+pub const MAX_ROW_CHARS: usize = 6_000;
 /// Skip pathological JSONL lines exceeding 1 MiB.
 const MAX_LINE_BYTES: usize = 1024 * 1024;
-const USER_MAX_CHARS: usize = 8_000;
-const ASSISTANT_MAX_CHARS: usize = 6_000;
-const TOOL_ERROR_MAX_CHARS: usize = 4_000;
-const CHECKPOINT_MAX_CHARS: usize = 6_000;
+const USER_MAX_CHARS: usize = 6_000;
+const ASSISTANT_MAX_CHARS: usize = 4_000;
+const TOOL_ERROR_MAX_CHARS: usize = 3_000;
+const CHECKPOINT_MAX_CHARS: usize = 4_000;
 const TOOL_ARG_MAX_CHARS: usize = 160;
 const MAX_TOOLS_PER_STEP: usize = 6;
 const OMITTED_MARKER: &str = "[... response items omitted ...]";
@@ -593,10 +598,11 @@ fn parse_step(step: &Value, out: &mut ParsedTranscript, pending_calls: &mut VecD
                     .as_ref()
                     .map(|p| format!("[{}] ", p.name))
                     .unwrap_or_default();
+                let line_capped = clip_lines(trimmed_body, TOOL_OUTPUT_MAX_LINES);
                 push(
                     out,
                     EvidenceTier::Tool,
-                    format!("{prefix}{}", clip(trimmed_body, TOOL_OUTPUT_MAX_CHARS)),
+                    format!("{prefix}{}", clip(&line_capped, TOOL_OUTPUT_MAX_CHARS)),
                 );
             }
         }
@@ -724,11 +730,64 @@ pub fn clip(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// Line-count clip keeping head + tail lines when a verbose tool output exceeds `max_lines`.
+pub fn clip_lines(s: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let lines: Vec<&str> = s.lines().collect();
+    if lines.len() <= max_lines {
+        return s.to_string();
+    }
+    let head = max_lines / 2;
+    let tail = max_lines.saturating_sub(head + 1);
+    let mut out = Vec::with_capacity(max_lines);
+    out.extend_from_slice(&lines[..head]);
+    out.push("…[lines omitted]…");
+    if tail > 0 {
+        out.extend_from_slice(&lines[lines.len() - tail..]);
+    }
+    out.join("\n")
+}
+
+/// UTF-8 byte-boundary-safe clip with an ellipsis marker, guaranteeing `out.len() <= max_bytes`.
+fn clip_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SUFFIX: &str = " …[truncated]";
+    if max_bytes <= SUFFIX.len() {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let mut end = max_bytes - SUFFIX.len();
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push_str(SUFFIX);
+    out
+}
+
+fn count_str_lines(s: &str) -> usize {
+    if s.is_empty() { 0 } else { s.bytes().filter(|&b| b == b'\n').count() + 1 }
+}
+
 /// Render parsed transcript using Codex V2-style tiered provenance budgeting:
 /// selects newest evidence first within each priority tier (`Human > Final >
 /// OtherAgent > Commentary > ToolError > Tool`), then renders selected items in
 /// original chronological order while collapsing omitted gaps.
-pub fn render_transcript(parsed: &ParsedTranscript, max_chars: usize) -> String {
+///
+/// Enforces BOTH a UTF-8 byte ceiling (`max_bytes`) and a line ceiling
+/// (`DEFAULT_PHASE1_MAX_LINES`) so staged files fit inside a single `read_file` call.
+pub fn render_transcript(parsed: &ParsedTranscript, max_bytes: usize) -> String {
+    render_transcript_bounded(parsed, max_bytes, DEFAULT_PHASE1_MAX_LINES)
+}
+
+pub fn render_transcript_bounded(parsed: &ParsedTranscript, max_bytes: usize, max_lines: usize) -> String {
     let rows: Vec<(EvidenceTier, String)> = parsed
         .entries
         .iter()
@@ -739,40 +798,54 @@ pub fn render_transcript(parsed: &ParsedTranscript, max_chars: usize) -> String 
         })
         .collect();
 
-    if rows.is_empty() || max_chars == 0 {
+    if rows.is_empty() || max_bytes == 0 || max_lines == 0 {
         return String::new();
     }
 
-    let separator = 2usize; // "\n\n"
-    let omitted_cost = OMITTED_MARKER.chars().count() + separator;
-    let total_untrimmed: usize = rows
+    let separator_bytes = 2usize; // "\n\n"
+    let separator_lines = 1usize; // one blank line between chunks
+    let omitted_bytes = OMITTED_MARKER.len() + separator_bytes;
+    let total_bytes: usize = rows
         .iter()
-        .map(|(_, s)| s.chars().count() + separator)
+        .map(|(_, s)| s.len() + separator_bytes)
         .sum::<usize>()
-        .saturating_sub(separator);
-    if total_untrimmed <= max_chars {
+        .saturating_sub(separator_bytes);
+    let total_lines: usize = rows
+        .iter()
+        .map(|(_, s)| count_str_lines(s) + separator_lines)
+        .sum::<usize>()
+        .saturating_sub(separator_lines);
+    if total_bytes <= max_bytes && total_lines <= max_lines {
         return rows.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n\n");
     }
 
-    let mut remaining = max_chars.saturating_sub(omitted_cost);
+    // Reserve headroom for omitted markers inserted between dropped spans.
+    let mut remaining_bytes = max_bytes.saturating_sub(omitted_bytes);
+    let mut remaining_lines = max_lines.saturating_sub(2);
     let mut selected: Vec<Option<String>> = vec![None; rows.len()];
 
     for tier in EvidenceTier::ALL_BY_PRIORITY {
         for (idx, (row_tier, text)) in rows.iter().enumerate().rev() {
-            if *row_tier != tier || remaining < 24 {
+            if *row_tier != tier || remaining_bytes < 24 || remaining_lines < 2 {
                 continue;
             }
-            let text_len = text.chars().count();
-            let chosen = if text_len + separator <= remaining {
+            let row_lines = count_str_lines(text);
+            let chosen = if text.len() + separator_bytes <= remaining_bytes && row_lines + separator_lines <= remaining_lines {
                 text.clone()
-            } else if tier == EvidenceTier::Tool && remaining > 40 {
-                // Only trim low-tier tool outputs to fill residual budget; never silently chop a high-tier message when small budget remains.
-                clip(text, remaining.saturating_sub(separator + 16))
+            } else if tier == EvidenceTier::Tool && remaining_bytes > 64 && remaining_lines > 4 {
+                // Only trim low-tier tool outputs to fill residual budget.
+                let line_trimmed = clip_lines(text, remaining_lines.saturating_sub(separator_lines + 1));
+                clip_bytes(&line_trimmed, remaining_bytes.saturating_sub(separator_bytes))
             } else {
                 continue;
             };
-            let used = chosen.chars().count() + separator;
-            remaining = remaining.saturating_sub(used);
+            let used_bytes = chosen.len() + separator_bytes;
+            let used_lines = count_str_lines(&chosen) + separator_lines;
+            if used_bytes > remaining_bytes || used_lines > remaining_lines {
+                continue;
+            }
+            remaining_bytes = remaining_bytes.saturating_sub(used_bytes);
+            remaining_lines = remaining_lines.saturating_sub(used_lines);
             selected[idx] = Some(chosen);
         }
     }
@@ -792,9 +865,12 @@ pub fn render_transcript(parsed: &ParsedTranscript, max_chars: usize) -> String 
             None => {}
         }
     }
-    let rendered = chunks.join("\n\n");
-    if rendered.chars().count() > max_chars {
-        return clip(&rendered, max_chars.saturating_sub(16));
+    let mut rendered = chunks.join("\n\n");
+    if count_str_lines(&rendered) > max_lines {
+        rendered = clip_lines(&rendered, max_lines);
+    }
+    if rendered.len() > max_bytes {
+        return clip_bytes(&rendered, max_bytes);
     }
     rendered
 }
@@ -918,6 +994,30 @@ mod tests {
         let p2 = out.find("HUMAN_LATE_CORRECTION").unwrap();
         let p3 = out.find("ASSISTANT_FINAL_ANSWER").unwrap();
         assert!(p0 < p2 && p2 < p3, "chronological order must be preserved");
+    }
+
+    #[test]
+    fn render_enforces_utf8_byte_and_line_limits_for_single_read_file() {
+        let mut entries = Vec::new();
+        for i in 0..40 {
+            entries.push(TranscriptEntry {
+                step_index: i * 2,
+                tier: EvidenceTier::Human,
+                created_at: Some(format!("t{i}")),
+                text: format!("中文需求第{i}条：请保持简洁并输出验证命令。"),
+            });
+            entries.push(TranscriptEntry {
+                step_index: i * 2 + 1,
+                tier: EvidenceTier::Tool,
+                created_at: Some(format!("t{i}b")),
+                text: (0..40).map(|l| format!("log line {i}-{l}: {}", "中文日志".repeat(12))).collect::<Vec<_>>().join("\n"),
+            });
+        }
+        let parsed = ParsedTranscript { entries, ..Default::default() };
+        let rendered = render_transcript(&parsed, DEFAULT_PHASE1_MAX_CHARS);
+        assert!(rendered.len() <= DEFAULT_PHASE1_MAX_CHARS, "bytes={} > {}", rendered.len(), DEFAULT_PHASE1_MAX_CHARS);
+        assert!(rendered.lines().count() <= DEFAULT_PHASE1_MAX_LINES, "lines={} > {}", rendered.lines().count(), DEFAULT_PHASE1_MAX_LINES);
+        assert!(rendered.contains("中文需求第39条"), "latest human message must be retained");
     }
 
     #[test]

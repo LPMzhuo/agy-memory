@@ -3,6 +3,10 @@ import {
   type ConfigData,
   type ConfigResponse,
   type EnvOverrideInfo,
+  type GatewayModelInfo,
+  type GatewayProbeResult,
+  type Phase1Backend,
+  type Phase1GatewayProtocol,
   type UpdateChannel,
   type UpdateCheckResult,
 } from '../types';
@@ -10,6 +14,7 @@ import { escapeHtml, formatLocalTime, ICONS } from '../utils';
 
 export interface ConfigTabCallbacks {
   onSave: (config: ConfigData) => Promise<void>;
+  onFetchGatewayModels: (gatewayUrl: string, gatewayApiKeyEnv: string) => Promise<void>;
   onCheckUpdate: (channel: UpdateChannel) => Promise<void>;
   onApplyUpdate: (target: 'agy_memory' | 'engram', channel: UpdateChannel) => Promise<void>;
   onRestartServer: () => Promise<void>;
@@ -21,6 +26,8 @@ export interface ConfigViewModel {
   loading: boolean;
   saving: boolean;
   error: string | null;
+  gatewayProbe: GatewayProbeResult | null;
+  fetchingGatewayModels: boolean;
   updateCheck: UpdateCheckResult | null;
   checkingUpdate: boolean;
   updatingTarget: 'agy_memory' | 'engram' | null;
@@ -28,16 +35,20 @@ export interface ConfigViewModel {
 }
 
 const CUSTOM_SENTINEL = '__custom__';
+const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function cloneConfig(c: ConfigData): ConfigData {
   return {
     auto_consolidate: { ...c.auto_consolidate },
     manual_consolidate: { ...c.manual_consolidate },
+    phase1: { ...DEFAULT_CONFIG.phase1, ...(c.phase1 ?? {}) },
     update: { ...(c.update ?? DEFAULT_CONFIG.update) },
   };
 }
 
 function configsEqual(a: ConfigData, b: ConfigData): boolean {
+  const ap = { ...DEFAULT_CONFIG.phase1, ...(a.phase1 ?? {}) };
+  const bp = { ...DEFAULT_CONFIG.phase1, ...(b.phase1 ?? {}) };
   const au = a.update ?? DEFAULT_CONFIG.update;
   const bu = b.update ?? DEFAULT_CONFIG.update;
   return (
@@ -46,10 +57,33 @@ function configsEqual(a: ConfigData, b: ConfigData): boolean {
     a.auto_consolidate.min_sessions === b.auto_consolidate.min_sessions &&
     a.auto_consolidate.max_hours === b.auto_consolidate.max_hours &&
     a.manual_consolidate.model === b.manual_consolidate.model &&
+    ap.backend === bp.backend &&
+    ap.native_model === bp.native_model &&
+    ap.gateway_url === bp.gateway_url &&
+    ap.gateway_model === bp.gateway_model &&
+    ap.gateway_protocol === bp.gateway_protocol &&
+    ap.gateway_api_key_env === bp.gateway_api_key_env &&
+    ap.disable_thinking === bp.disable_thinking &&
+    ap.concurrency === bp.concurrency &&
+    ap.fallback_to_native === bp.fallback_to_native &&
     au.auto_enabled === bu.auto_enabled &&
     au.channel === bu.channel &&
     au.check_interval_hours === bu.check_interval_hours
   );
+}
+
+function formatGatewayModelLabel(m: GatewayModelInfo): string {
+  const parts: string[] = [];
+  if (m.display_name && m.display_name !== m.id) {
+    parts.push(`${m.display_name} [${m.id}]`);
+  } else {
+    parts.push(m.id);
+  }
+  const meta: string[] = [];
+  if (m.ratio) meta.push(m.ratio);
+  if (m.context_window) meta.push(`${Math.round(m.context_window / 1000)}k ctx`);
+  meta.push(m.suggested_protocol);
+  return `${parts[0]} (${meta.join(' · ')})`;
 }
 
 function findOverride(
@@ -70,6 +104,8 @@ export class ConfigTabView {
   private draft: ConfigData = cloneConfig(DEFAULT_CONFIG);
   private draftAutoCustom = false;
   private draftManualCustom = false;
+  private draftPhase1NativeCustom = false;
+  private draftGatewayModelCustom = false;
   private initializedFromServer = false;
   private lastVm: ConfigViewModel | null = null;
   private validationError: string | null = null;
@@ -83,6 +119,8 @@ export class ConfigTabView {
     const presets = res.model_presets ?? [];
     this.draftAutoCustom = !presets.includes(this.draft.auto_consolidate.model);
     this.draftManualCustom = !presets.includes(this.draft.manual_consolidate.model);
+    this.draftPhase1NativeCustom = !presets.includes(this.draft.phase1.native_model);
+    this.draftGatewayModelCustom = false;
     this.initializedFromServer = true;
     this.validationError = null;
   }
@@ -139,8 +177,36 @@ export class ConfigTabView {
       'AGY_MEMORY_AUTO_CONSOLIDATE_MAX_HOURS',
     );
     const ovManualModel = findOverride(overrides, 'manual_consolidate.model', 'AGY_MEMORY_MANUAL_MODEL');
+    const ovP1Backend = findOverride(overrides, 'phase1.backend', 'AGY_MEMORY_PHASE1_BACKEND');
+    const ovP1NativeModel = findOverride(overrides, 'phase1.native_model', 'AGY_MEMORY_PHASE1_MODEL');
+    const ovP1GwUrl = findOverride(overrides, 'phase1.gateway_url', 'AGY_MEMORY_PHASE1_GATEWAY_URL');
+    const ovP1GwModel = findOverride(overrides, 'phase1.gateway_model', 'AGY_MEMORY_PHASE1_GATEWAY_MODEL');
+    const ovP1GwProto = findOverride(overrides, 'phase1.gateway_protocol', 'AGY_MEMORY_PHASE1_GATEWAY_PROTOCOL');
+    const ovP1GwKeyEnv = findOverride(overrides, 'phase1.gateway_api_key_env', 'AGY_MEMORY_PHASE1_GATEWAY_API_KEY_ENV');
+    const ovP1Concurrency = findOverride(overrides, 'phase1.concurrency', 'AGY_MEMORY_PHASE1_CONCURRENCY');
     const ovUpdateEnabled = findOverride(overrides, 'update.auto_enabled', 'AGY_MEMORY_AUTO_UPDATE');
     const ovUpdateChannel = findOverride(overrides, 'update.channel', 'AGY_MEMORY_UPDATE_CHANNEL');
+
+    const gwProbe = vm.gatewayProbe;
+    const gwModels = gwProbe?.ok ? gwProbe.models : [];
+    const curGwModel = this.draft.phase1.gateway_model;
+    const curGwInList = gwModels.some((m) => m.id === curGwModel);
+
+    const buildGatewayModelOptions = () => {
+      const placeholderSelected = !this.draftGatewayModelCustom && curGwModel === '';
+      let html = `<option value="" ${placeholderSelected ? 'selected' : ''}>— 请选择网关精确模型 ID —</option>`;
+      if (curGwModel && !curGwInList && !this.draftGatewayModelCustom) {
+        html += `<option value="${escapeHtml(curGwModel)}" selected>${escapeHtml(curGwModel)} (当前已保存，网关未返回)</option>`;
+      }
+      for (const m of gwModels) {
+        const selected = !this.draftGatewayModelCustom && curGwModel === m.id;
+        html += `<option value="${escapeHtml(m.id)}" ${selected ? 'selected' : ''}>${escapeHtml(
+          formatGatewayModelLabel(m),
+        )}</option>`;
+      }
+      html += `<option value="${CUSTOM_SENTINEL}" ${this.draftGatewayModelCustom ? 'selected' : ''}>手动输入精确 ID…</option>`;
+      return html;
+    };
 
     const renderOverrideBadge = (ov: EnvOverrideInfo | null) =>
       ov
@@ -185,6 +251,232 @@ export class ConfigTabView {
               )}</span></div>`
             : ''
         }
+
+        <div class="config-card">
+          <h3 class="config-section-title">Phase 1 记忆提取引擎</h3>
+
+          <div class="form-row">
+            <label class="form-label" for="cfg-p1-backend">
+              <span>提取方式</span>
+              <span class="form-hint">选择使用 Antigravity 原生 Gemini 模型，或连接本地/外部网关直调 API</span>
+            </label>
+            <div class="form-control">
+              <select id="cfg-p1-backend" class="select-input" data-cfg-p1-backend style="min-width: 280px;">
+                <option value="native" ${this.draft.phase1.backend === 'native' ? 'selected' : ''}>
+                  Gemini 原生模型（Antigravity 剥离代理）
+                </option>
+                <option value="gateway" ${this.draft.phase1.backend === 'gateway' ? 'selected' : ''}>
+                  连接网关直调 API（Codex Phase 1 同构）
+                </option>
+              </select>
+              ${renderOverrideBadge(ovP1Backend)}
+            </div>
+          </div>
+
+          ${
+            this.draft.phase1.backend === 'native'
+              ? `
+                <div class="form-row">
+                  <label class="form-label" for="cfg-p1-native-model">
+                    <span>Phase 1 原生模型</span>
+                    <span class="form-hint">通过插件剥离版 agy-memory-phase1-extractor 提取（推荐 Low 档位）</span>
+                  </label>
+                  <div class="form-control">
+                    <div class="form-inline">
+                      <select id="cfg-p1-native-model" class="select-input" data-cfg-p1-native-select style="min-width: 240px;">
+                        ${buildModelOptions(this.draft.phase1.native_model, this.draftPhase1NativeCustom)}
+                      </select>
+                      ${
+                        this.draftPhase1NativeCustom
+                          ? `<input
+                              type="text"
+                              class="text-input"
+                              data-cfg-p1-native-custom
+                              value="${escapeHtml(this.draft.phase1.native_model)}"
+                              placeholder="输入原生模型名称"
+                              style="min-width: 220px;"
+                            />`
+                          : ''
+                      }
+                    </div>
+                    ${renderOverrideBadge(ovP1NativeModel)}
+                  </div>
+                </div>
+              `
+              : `
+                <div class="form-row">
+                  <label class="form-label" for="cfg-p1-gw-url">
+                    <span>网关地址</span>
+                    <span class="form-hint">例如 codex-mixin 本地网关 http://127.0.0.1:8241（回环地址自动绕过代理）</span>
+                  </label>
+                  <div class="form-control">
+                    <div class="form-inline" style="flex-wrap: wrap; gap: 8px;">
+                      <input
+                        id="cfg-p1-gw-url"
+                        type="text"
+                        class="text-input mono"
+                        data-cfg-p1-gw-url
+                        value="${escapeHtml(this.draft.phase1.gateway_url)}"
+                        placeholder="http://127.0.0.1:8241"
+                        style="min-width: 250px;"
+                      />
+                      <button type="button" class="btn btn-primary" data-cfg-gw-fetch ${
+                        vm.fetchingGatewayModels ? 'disabled' : ''
+                      }>
+                        ${vm.fetchingGatewayModels ? '正在连接…' : '连接并获取模型'}
+                      </button>
+                    </div>
+                    ${renderOverrideBadge(ovP1GwUrl)}
+                  </div>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label" for="cfg-p1-gw-key-env">
+                    <span>API Key 环境变量名（可选）</span>
+                    <span class="form-hint">仅填写环境变量名（如 DEEPSEEK_API_KEY），不存明文密钥；本地 codex-mixin 留空即可</span>
+                  </label>
+                  <div class="form-control">
+                    <input
+                      id="cfg-p1-gw-key-env"
+                      type="text"
+                      class="text-input mono"
+                      data-cfg-p1-gw-key-env
+                      value="${escapeHtml(this.draft.phase1.gateway_api_key_env)}"
+                      placeholder="留空（本地网关免鉴权）"
+                      style="min-width: 250px;"
+                    />
+                    ${renderOverrideBadge(ovP1GwKeyEnv)}
+                  </div>
+                </div>
+
+                <div style="margin: 6px 0 10px;">
+                  ${
+                    gwProbe
+                      ? gwProbe.ok
+                        ? `<div class="banner banner-info" style="margin:0;">
+                            <span>已连接 <span class="mono">${escapeHtml(gwProbe.endpoint)}</span>（${gwProbe.latency_ms}ms），从 <span class="mono">/v1/models</span> 拉取到 <strong>${gwModels.length}</strong> 个精确可用模型。请选择其一后点击底部「保存配置」。</span>
+                          </div>`
+                        : `<div class="banner banner-danger" style="margin:0;">
+                            ${ICONS.warning}
+                            <span>连接失败：${escapeHtml(gwProbe.error || '未知错误')}</span>
+                          </div>`
+                      : `<div class="muted" style="font-size: 12px;">点击上方「连接并获取模型」从网关实时拉取可用模型列表，由你直接选定精确模型 ID（不做自动名称映射）。</div>`
+                  }
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label" for="cfg-p1-gw-model">
+                    <span>网关模型（精确 ID）</span>
+                    <span class="form-hint">直传所选精确 ID，不做前缀或别名映射</span>
+                  </label>
+                  <div class="form-control">
+                    <div class="form-inline" style="flex-wrap: wrap; gap: 8px;">
+                      ${
+                        gwModels.length > 0
+                          ? `<select id="cfg-p1-gw-model" class="select-input mono" data-cfg-p1-gw-model-select style="min-width: 300px; max-width: 100%;">
+                              ${buildGatewayModelOptions()}
+                            </select>`
+                          : ''
+                      }
+                      ${
+                        gwModels.length === 0 || this.draftGatewayModelCustom
+                          ? `<input
+                              id="${gwModels.length === 0 ? 'cfg-p1-gw-model' : 'cfg-p1-gw-model-custom'}"
+                              type="text"
+                              class="text-input mono"
+                              data-cfg-p1-gw-model-input
+                              value="${escapeHtml(this.draft.phase1.gateway_model)}"
+                              placeholder="${
+                                gwModels.length === 0
+                                  ? '先点「连接并获取模型」获取并选择'
+                                  : '输入网关精确模型 ID'
+                              }"
+                              style="min-width: 280px;"
+                            />`
+                          : ''
+                      }
+                    </div>
+                    ${renderOverrideBadge(ovP1GwModel)}
+                  </div>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label" for="cfg-p1-gw-proto">
+                    <span>接口协议</span>
+                    <span class="form-hint">选中网关模型时会自动填入该模型声明的协议，也可手动切换</span>
+                  </label>
+                  <div class="form-control">
+                    <select id="cfg-p1-gw-proto" class="select-input" data-cfg-p1-gw-proto style="min-width: 280px;">
+                      <option value="anthropic_messages" ${
+                        this.draft.phase1.gateway_protocol === 'anthropic_messages' ? 'selected' : ''
+                      }>Anthropic Messages (/v1/messages)</option>
+                      <option value="openai_responses" ${
+                        this.draft.phase1.gateway_protocol === 'openai_responses' ? 'selected' : ''
+                      }>OpenAI Responses (/v1/responses, SSE + strict schema)</option>
+                      <option value="openai_chat" ${
+                        this.draft.phase1.gateway_protocol === 'openai_chat' ? 'selected' : ''
+                      }>OpenAI Chat Completions (/v1/chat/completions)</option>
+                    </select>
+                    ${renderOverrideBadge(ovP1GwProto)}
+                  </div>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label">
+                    <span>关闭思考 / 低推理档位</span>
+                    <span class="form-hint">/v1/messages 传 thinking: disabled；/v1/responses 传 reasoning.effort: low（大幅提速省费）</span>
+                  </label>
+                  <div class="form-control">
+                    <label class="switch">
+                      <input type="checkbox" data-cfg-p1-no-think ${this.draft.phase1.disable_thinking ? 'checked' : ''} />
+                      <span class="switch-track"></span>
+                      <span>${this.draft.phase1.disable_thinking ? '已开启（推荐）' : '使用模型默认思考'}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label" for="cfg-p1-concurrency">
+                    <span>并发提取数</span>
+                    <span class="form-hint">Rust CLI 并行调用网关的最大并发数（1–8，对齐 Codex）</span>
+                  </label>
+                  <div class="form-control">
+                    <div class="form-inline">
+                      <input
+                        id="cfg-p1-concurrency"
+                        type="number"
+                        min="1"
+                        max="8"
+                        step="1"
+                        class="text-input"
+                        data-cfg-p1-concurrency
+                        value="${this.draft.phase1.concurrency}"
+                        style="width: 90px;"
+                      />
+                      <span class="muted">并发</span>
+                    </div>
+                    ${renderOverrideBadge(ovP1Concurrency)}
+                  </div>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label">
+                    <span>网关不可用时自动降级</span>
+                    <span class="form-hint">网关未运行或所选模型下线时退回原生剥离代理，不中断整理</span>
+                  </label>
+                  <div class="form-control">
+                    <label class="switch">
+                      <input type="checkbox" data-cfg-p1-fallback ${
+                        this.draft.phase1.fallback_to_native ? 'checked' : ''
+                      } />
+                      <span class="switch-track"></span>
+                      <span>${this.draft.phase1.fallback_to_native ? '自动降级到原生模型' : '直接报错中止'}</span>
+                    </label>
+                  </div>
+                </div>
+              `
+          }
+        </div>
 
         <div class="config-card">
           <h3 class="config-section-title">后台自动整理 (SessionStart)</h3>
@@ -279,12 +571,12 @@ export class ConfigTabView {
         </div>
 
         <div class="config-card">
-          <h3 class="config-section-title">手动整理 (/consolidate-memory)</h3>
+          <h3 class="config-section-title">手动整理 Phase 2 (/consolidate-memory)</h3>
 
           <div class="form-row">
             <label class="form-label" for="cfg-manual-model">
-              <span>手动整理模型</span>
-              <span class="form-hint">执行 /consolidate-memory 时通过 prepare 透传给技能</span>
+              <span>手动整理 Phase 2 合并模型</span>
+              <span class="form-hint">执行 /consolidate-memory 的 Phase 2 双层手册合并模型（Phase 1 由上方提取引擎控制）</span>
             </label>
             <div class="form-control">
               <div class="form-inline">
@@ -487,6 +779,107 @@ export class ConfigTabView {
   private bindEvents(presets: string[]): void {
     if (!this.container) return;
 
+    this.container.querySelector<HTMLSelectElement>('[data-cfg-p1-backend]')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value;
+      this.draft.phase1.backend = val === 'gateway' ? ('gateway' as Phase1Backend) : ('native' as Phase1Backend);
+      this.validationError = null;
+      this.render();
+    });
+
+    this.container.querySelector<HTMLSelectElement>('[data-cfg-p1-native-select]')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value;
+      if (val === CUSTOM_SENTINEL) {
+        this.draftPhase1NativeCustom = true;
+      } else {
+        this.draftPhase1NativeCustom = false;
+        this.draft.phase1.native_model = val;
+      }
+      this.validationError = null;
+      this.render();
+      if (this.draftPhase1NativeCustom) {
+        this.container?.querySelector<HTMLInputElement>('[data-cfg-p1-native-custom]')?.focus();
+      }
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-p1-native-custom]')?.addEventListener('input', (e) => {
+      this.draft.phase1.native_model = (e.target as HTMLInputElement).value;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-p1-gw-url]')?.addEventListener('input', (e) => {
+      this.draft.phase1.gateway_url = (e.target as HTMLInputElement).value;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-p1-gw-key-env]')?.addEventListener('input', (e) => {
+      this.draft.phase1.gateway_api_key_env = (e.target as HTMLInputElement).value;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector('[data-cfg-gw-fetch]')?.addEventListener('click', () => {
+      const gwUrl = this.draft.phase1.gateway_url.trim();
+      const keyEnv = this.draft.phase1.gateway_api_key_env.trim();
+      if (!gwUrl || (!gwUrl.startsWith('http://') && !gwUrl.startsWith('https://'))) {
+        this.validationError = '网关地址必须以 http:// 或 https:// 开头。';
+        this.render();
+        return;
+      }
+      if (keyEnv && !ENV_VAR_RE.test(keyEnv)) {
+        this.validationError = 'API Key 环境变量名只能包含字母、数字和下划线（请勿直接粘贴明文密钥）。';
+        this.render();
+        return;
+      }
+      this.validationError = null;
+      this.draftGatewayModelCustom = false;
+      void this.callbacks.onFetchGatewayModels(gwUrl, keyEnv);
+    });
+
+    this.container.querySelector<HTMLSelectElement>('[data-cfg-p1-gw-model-select]')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value;
+      if (val === CUSTOM_SENTINEL) {
+        this.draftGatewayModelCustom = true;
+      } else {
+        this.draftGatewayModelCustom = false;
+        this.draft.phase1.gateway_model = val;
+        const found = this.lastVm?.gatewayProbe?.models.find((m) => m.id === val);
+        if (found) {
+          this.draft.phase1.gateway_protocol = found.suggested_protocol;
+        }
+      }
+      this.validationError = null;
+      this.render();
+      if (this.draftGatewayModelCustom) {
+        this.container?.querySelector<HTMLInputElement>('[data-cfg-p1-gw-model-input]')?.focus();
+      }
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-p1-gw-model-input]')?.addEventListener('input', (e) => {
+      this.draft.phase1.gateway_model = (e.target as HTMLInputElement).value;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLSelectElement>('[data-cfg-p1-gw-proto]')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value as Phase1GatewayProtocol;
+      this.draft.phase1.gateway_protocol = val;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-p1-no-think]')?.addEventListener('change', (e) => {
+      this.draft.phase1.disable_thinking = (e.target as HTMLInputElement).checked;
+      this.render();
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-p1-concurrency]')?.addEventListener('input', (e) => {
+      const num = Number((e.target as HTMLInputElement).value);
+      this.draft.phase1.concurrency = Number.isFinite(num) ? Math.trunc(num) : 0;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-p1-fallback]')?.addEventListener('change', (e) => {
+      this.draft.phase1.fallback_to_native = (e.target as HTMLInputElement).checked;
+      this.render();
+    });
+
     this.container.querySelector<HTMLInputElement>('[data-cfg-enabled]')?.addEventListener('change', (e) => {
       this.draft.auto_consolidate.enabled = (e.target as HTMLInputElement).checked;
       this.validationError = null;
@@ -580,6 +973,8 @@ export class ConfigTabView {
       this.draft = cloneConfig(DEFAULT_CONFIG);
       this.draftAutoCustom = !presets.includes(this.draft.auto_consolidate.model);
       this.draftManualCustom = !presets.includes(this.draft.manual_consolidate.model);
+      this.draftPhase1NativeCustom = !presets.includes(this.draft.phase1.native_model);
+      this.draftGatewayModelCustom = false;
       this.validationError = null;
       this.render();
       this.callbacks.onResetDefaults?.();
@@ -588,13 +983,44 @@ export class ConfigTabView {
     this.container.querySelector('[data-cfg-save]')?.addEventListener('click', () => {
       const autoModel = this.draft.auto_consolidate.model.trim();
       const manualModel = this.draft.manual_consolidate.model.trim();
+      const p1NativeModel = this.draft.phase1.native_model.trim();
+      const p1GwUrl = this.draft.phase1.gateway_url.trim();
+      const p1GwModel = this.draft.phase1.gateway_model.trim();
+      const p1GwKeyEnv = this.draft.phase1.gateway_api_key_env.trim();
       if (!autoModel) {
         this.validationError = '后台自动整理模型不能为空。';
         this.render();
         return;
       }
       if (!manualModel) {
-        this.validationError = '手动整理模型不能为空。';
+        this.validationError = '手动整理 Phase 2 模型不能为空。';
+        this.render();
+        return;
+      }
+      if (!p1NativeModel) {
+        this.validationError = 'Phase 1 原生模型不能为空。';
+        this.render();
+        return;
+      }
+      if (this.draft.phase1.backend === 'gateway') {
+        if (!p1GwUrl || (!p1GwUrl.startsWith('http://') && !p1GwUrl.startsWith('https://'))) {
+          this.validationError = '网关模式下，网关地址必须以 http:// 或 https:// 开头。';
+          this.render();
+          return;
+        }
+        if (!p1GwModel) {
+          this.validationError = '网关模式下请先点击「连接并获取模型」并选择要使用的精确模型 ID。';
+          this.render();
+          return;
+        }
+      }
+      if (p1GwKeyEnv && !ENV_VAR_RE.test(p1GwKeyEnv)) {
+        this.validationError = 'API Key 环境变量名只能包含字母、数字和下划线（请勿粘贴明文密钥）。';
+        this.render();
+        return;
+      }
+      if (!Number.isInteger(this.draft.phase1.concurrency) || this.draft.phase1.concurrency < 1 || this.draft.phase1.concurrency > 8) {
+        this.validationError = '并发提取数必须为 1 到 8 之间的整数。';
         this.render();
         return;
       }
@@ -623,6 +1049,17 @@ export class ConfigTabView {
         },
         manual_consolidate: {
           model: manualModel,
+        },
+        phase1: {
+          backend: this.draft.phase1.backend,
+          native_model: p1NativeModel,
+          gateway_url: p1GwUrl || DEFAULT_CONFIG.phase1.gateway_url,
+          gateway_model: p1GwModel,
+          gateway_protocol: this.draft.phase1.gateway_protocol,
+          gateway_api_key_env: p1GwKeyEnv,
+          disable_thinking: this.draft.phase1.disable_thinking,
+          concurrency: this.draft.phase1.concurrency,
+          fallback_to_native: this.draft.phase1.fallback_to_native,
         },
         update: {
           auto_enabled: this.draft.update.auto_enabled,

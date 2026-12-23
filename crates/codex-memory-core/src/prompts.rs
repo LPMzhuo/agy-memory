@@ -57,6 +57,8 @@ pub struct Phase2ConsolidationParams<'a> {
     pub budgets: TokenBudgets,
     pub max_unused_days: u32,
     pub pruning_candidates: &'a [String],
+    /// Optional pre-computed inventory of `rollout_summaries/` files and current summary sizes.
+    pub workspace_inventory: Option<&'a str>,
 }
 
 /// Returns the Phase 1 extraction system prompt.
@@ -112,6 +114,15 @@ pub fn render_phase2_consolidation(params: &Phase2ConsolidationParams<'_>) -> St
         lines
     };
 
+    let inventory_block = match params
+        .workspace_inventory
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(inv) => format!("\n### Current Workspace Inventory & Summary Budgets (pre-computed; do NOT run `ls`)\n{inv}\n\n"),
+        None => String::new(),
+    };
+
     let memory_root = params.memory_root.display().to_string();
     let global_max_tokens = params.budgets.global_max_tokens.to_string();
     let global_max_chars = params.budgets.global_max_chars.to_string();
@@ -131,6 +142,7 @@ pub fn render_phase2_consolidation(params: &Phase2ConsolidationParams<'_>) -> St
             ("project_max_chars", &project_max_chars),
             ("max_unused_days", &max_unused_days),
             ("pruning_candidates_block", &pruning_block),
+            ("workspace_inventory_block", &inventory_block),
         ],
     )
 }
@@ -219,6 +231,7 @@ mod tests {
             budgets: TokenBudgets::default(),
             max_unused_days: 30,
             pruning_candidates: &candidates,
+            workspace_inventory: Some("- global/memory_summary.md: 1200/3500 chars"),
         });
 
         assert!(!rendered.contains("{{"));
@@ -229,5 +242,6 @@ mod tests {
         assert!(rendered.contains("Do NOT create or populate a `skills/` directory"));
         assert!(rendered.contains("2026-01-01_old-ab12.md"));
         assert!(rendered.contains("phase2_workspace_diff.md"));
+        assert!(rendered.contains("1200/3500 chars"));
     }
 }

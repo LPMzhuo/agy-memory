@@ -10,6 +10,7 @@ import type {
   ActiveTab,
   ConfigData,
   ConfigResponse,
+  GatewayProbeResult,
   HandbooksResponse,
   ListMemoriesResponse,
   MemoryDetail,
@@ -65,6 +66,8 @@ class AgyMemoryApp {
   private configLoading = false;
   private configSaving = false;
   private configError: string | null = null;
+  private gatewayProbe: GatewayProbeResult | null = null;
+  private fetchingGatewayModels = false;
   private updateCheck: UpdateCheckResult | null = null;
   private checkingUpdate = false;
   private updatingTarget: 'agy_memory' | 'engram' | null = null;
@@ -227,6 +230,9 @@ class AgyMemoryApp {
     this.configTab = new ConfigTabView({
       onSave: async (cfg) => {
         await this.saveConfig(cfg);
+      },
+      onFetchGatewayModels: async (gatewayUrl, gatewayApiKeyEnv) => {
+        await this.fetchGatewayModels(gatewayUrl, gatewayApiKeyEnv);
       },
       onCheckUpdate: async (channel) => {
         await this.checkForUpdates(channel);
@@ -423,6 +429,8 @@ class AgyMemoryApp {
       loading: this.configLoading,
       saving: this.configSaving,
       error: this.configError,
+      gatewayProbe: this.gatewayProbe,
+      fetchingGatewayModels: this.fetchingGatewayModels,
       updateCheck: this.updateCheck,
       checkingUpdate: this.checkingUpdate,
       updatingTarget: this.updatingTarget,
@@ -862,6 +870,41 @@ class AgyMemoryApp {
       this.configSaving = false;
       if (this.activeTab === 'config') this.renderActiveTab();
       this.toast.show(`保存配置失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5000);
+    }
+  }
+
+  private async fetchGatewayModels(gatewayUrl: string, gatewayApiKeyEnv: string): Promise<void> {
+    this.fetchingGatewayModels = true;
+    if (this.activeTab === 'config') this.renderActiveTab();
+    try {
+      const res = await this.bridge.fetchGatewayModels({
+        gateway_url: gatewayUrl,
+        gateway_api_key_env: gatewayApiKeyEnv || undefined,
+      });
+      this.gatewayProbe = res;
+      this.fetchingGatewayModels = false;
+      if (this.activeTab === 'config') this.renderActiveTab();
+      if (res.ok) {
+        this.toast.show(
+          `已连接网关 ${res.endpoint}（${res.latency_ms}ms），拉取到 ${res.models.length} 个可用模型`,
+          'success',
+          3600,
+        );
+      } else {
+        this.toast.show(`网关连接失败：${res.error || '未知错误'}`, 'error', 5000);
+      }
+    } catch (err) {
+      this.fetchingGatewayModels = false;
+      this.gatewayProbe = {
+        ok: false,
+        endpoint: gatewayUrl,
+        healthy: false,
+        latency_ms: 0,
+        models: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+      if (this.activeTab === 'config') this.renderActiveTab();
+      this.toast.show(`获取网关模型失败：${this.gatewayProbe.error}`, 'error', 5000);
     }
   }
 

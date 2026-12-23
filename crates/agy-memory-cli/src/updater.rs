@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::{Ctx, DEFAULT_ENGRAM_BIN, normalize_update_channel};
+use crate::config::{Ctx, DEFAULT_ENGRAM_BIN, ensure_config_gitignored, normalize_update_channel};
 use crate::state_db::{now_rfc3339, parse_utc_timestamp};
 
 pub const UPDATE_STATE_FILENAME: &str = "update-state.json";
@@ -41,6 +41,8 @@ const PLUGIN_SYNC_FILES: &[&str] = &[
     "mcp_config.json",
     "rules/AGENTS.md",
     "skills/consolidate-memory/SKILL.md",
+    "agents/agy-memory-phase1-extractor.md",
+    "agents/agy-memory-phase2-consolidator.md",
     "LICENSE",
     "README.md",
 ];
@@ -303,6 +305,7 @@ pub fn load_update_state(ctx: &Ctx) -> UpdateStateFile {
 
 pub fn save_update_state(ctx: &Ctx, state: &UpdateStateFile) -> Result<()> {
     fs::create_dir_all(&ctx.memory_root)?;
+    let _ = ensure_config_gitignored(&ctx.memory_root);
     let target = update_state_path(ctx);
     let tmp = ctx.memory_root.join(UPDATE_STATE_TMP_FILENAME);
     let mut payload = serde_json::to_string_pretty(state)?;
@@ -323,6 +326,7 @@ struct UpdateLock {
 impl UpdateLock {
     fn try_acquire(ctx: &Ctx) -> Result<Option<Self>> {
         fs::create_dir_all(&ctx.memory_root)?;
+        let _ = ensure_config_gitignored(&ctx.memory_root);
         let path = ctx.memory_root.join(UPDATE_LOCK_FILENAME);
         let file = OpenOptions::new()
             .read(true)
@@ -1172,5 +1176,22 @@ mod tests {
         let rolled_ver = Command::new(&target_bin).arg("--version").output().unwrap();
         assert_eq!(String::from_utf8_lossy(&rolled_ver.stdout).trim(), "agy-memory 9.9.9");
         assert!(fs::read_to_string(plugin_dir.join("rules/AGENTS.md")).unwrap().contains("new rules"));
+    }
+
+    #[test]
+    fn save_update_state_and_lock_migrate_legacy_gitignore() {
+        let tmp = TempDir::new().unwrap();
+        let mem_root = tmp.path().join(".agy-memory");
+        fs::create_dir_all(&mem_root).unwrap();
+        fs::write(mem_root.join(".gitignore"), "state.db*\n.staging/\nphase2_workspace_diff.md\n").unwrap();
+
+        let ctx = Ctx::for_home(tmp.path());
+        save_update_state(&ctx, &UpdateStateFile::default()).unwrap();
+        let _lock = UpdateLock::try_acquire(&ctx).unwrap().expect("lock acquired");
+
+        let ignore = fs::read_to_string(mem_root.join(".gitignore")).unwrap();
+        assert!(ignore.contains("update-state.json*"));
+        assert!(ignore.contains("update.lock"));
+        assert!(ignore.contains("*.lock"));
     }
 }

@@ -4,6 +4,7 @@
 pub mod config;
 pub mod consolidate;
 pub mod engram;
+pub mod gateway;
 pub mod hooks;
 pub mod mcp_ui;
 pub mod repo_id;

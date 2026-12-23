@@ -1,6 +1,7 @@
 import type {
   ConfigData,
   ConfigResponse,
+  GatewayProbeResult,
   HandbooksResponse,
   ListMemoriesParams,
   ListMemoriesResponse,
@@ -391,6 +392,14 @@ export class MemoryApiBridge {
 
   saveConfig(config: ConfigData): Promise<ConfigResponse> {
     return this.call<ConfigResponse>('ui_save_config', { config });
+  }
+
+  fetchGatewayModels(params: { gateway_url: string; gateway_api_key_env?: string }): Promise<GatewayProbeResult> {
+    const args: Record<string, unknown> = { gateway_url: params.gateway_url };
+    if (params.gateway_api_key_env && params.gateway_api_key_env.trim() !== '') {
+      args.gateway_api_key_env = params.gateway_api_key_env.trim();
+    }
+    return this.call<GatewayProbeResult>('ui_fetch_gateway_models', args);
   }
 
   checkUpdate(params: { channel?: UpdateChannel; include_engram?: boolean } = {}): Promise<UpdateCheckResult> {

@@ -34,8 +34,22 @@ pub const ENV_AUTO_CONSOLIDATE_MAX_HOURS: &str = "AGY_MEMORY_AUTO_CONSOLIDATE_MA
 pub const ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: &str = "AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES";
 /// Env var overriding the automatic background consolidation model name.
 pub const ENV_AUTO_MODEL: &str = "AGY_MEMORY_AUTO_MODEL";
-/// Env var overriding the manual `/consolidate-memory` model name.
+/// Env var overriding the manual `/consolidate-memory` Phase 2 model name.
 pub const ENV_MANUAL_MODEL: &str = "AGY_MEMORY_MANUAL_MODEL";
+/// Env var overriding the Phase 1 extraction model name (Codex parity: Low effort).
+pub const ENV_PHASE1_MODEL: &str = "AGY_MEMORY_PHASE1_MODEL";
+/// Env var overriding the Phase 1 extraction backend (`native` | `gateway`).
+pub const ENV_PHASE1_BACKEND: &str = "AGY_MEMORY_PHASE1_BACKEND";
+/// Env var overriding the Phase 1 gateway base URL (e.g. `http://127.0.0.1:8241`).
+pub const ENV_PHASE1_GATEWAY_URL: &str = "AGY_MEMORY_PHASE1_GATEWAY_URL";
+/// Env var overriding the exact Phase 1 gateway model ID (no prefix/alias mapping).
+pub const ENV_PHASE1_GATEWAY_MODEL: &str = "AGY_MEMORY_PHASE1_GATEWAY_MODEL";
+/// Env var overriding the Phase 1 gateway protocol (`anthropic_messages` | `openai_responses` | `openai_chat`).
+pub const ENV_PHASE1_GATEWAY_PROTOCOL: &str = "AGY_MEMORY_PHASE1_GATEWAY_PROTOCOL";
+/// Env var specifying the name of the environment variable holding the gateway API key.
+pub const ENV_PHASE1_GATEWAY_API_KEY_ENV: &str = "AGY_MEMORY_PHASE1_GATEWAY_API_KEY_ENV";
+/// Env var overriding Phase 1 gateway parallel concurrency (`1..=8`).
+pub const ENV_PHASE1_CONCURRENCY: &str = "AGY_MEMORY_PHASE1_CONCURRENCY";
 /// Env var overriding the embedded MCP App HTML with a local file path (dev hot-reload).
 pub const ENV_UI_HTML: &str = "AGY_MEMORY_UI_HTML";
 /// Env var enabling/disabling background auto-update checks (`0`/`false`/`off` disables).
@@ -44,7 +58,7 @@ pub const ENV_AUTO_UPDATE: &str = "AGY_MEMORY_AUTO_UPDATE";
 pub const ENV_UPDATE_CHANNEL: &str = "AGY_MEMORY_UPDATE_CHANNEL";
 /// Env var overriding the GitHub repository slug used for self-updates.
 pub const ENV_UPDATE_REPO: &str = "AGY_MEMORY_UPDATE_REPO";
-/// Env var overriding Phase 1 max rendered transcript characters per session.
+/// Env var overriding Phase 1 max rendered transcript UTF-8 bytes per session.
 pub const ENV_PHASE1_MAX_CHARS: &str = "AGY_MEMORY_PHASE1_MAX_CHARS";
 
 pub const CONFIG_FILENAME: &str = "config.json";
@@ -54,6 +68,18 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const DEFAULT_AUTO_CONSOLIDATE_ENABLED: bool = true;
 pub const DEFAULT_AUTO_MODEL: &str = "Gemini Helium (Low)";
 pub const DEFAULT_MANUAL_MODEL: &str = "Gemini Helium (Medium)";
+pub const DEFAULT_PHASE1_MODEL: &str = "Gemini Helium (Low)";
+pub const BACKEND_NATIVE: &str = "native";
+pub const BACKEND_GATEWAY: &str = "gateway";
+pub const PROTOCOL_ANTHROPIC_MESSAGES: &str = "anthropic_messages";
+pub const PROTOCOL_OPENAI_RESPONSES: &str = "openai_responses";
+pub const PROTOCOL_OPENAI_CHAT: &str = "openai_chat";
+pub const DEFAULT_PHASE1_GATEWAY_URL: &str = "http://127.0.0.1:8241";
+pub const DEFAULT_PHASE1_GATEWAY_PROTOCOL: &str = PROTOCOL_ANTHROPIC_MESSAGES;
+pub const DEFAULT_PHASE1_CONCURRENCY: usize = 6;
+pub const MAX_PHASE1_CONCURRENCY: usize = 8;
+pub const DEFAULT_PHASE1_DISABLE_THINKING: bool = true;
+pub const DEFAULT_PHASE1_FALLBACK_TO_NATIVE: bool = true;
 pub const DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS: usize = 5;
 pub const DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS: u64 = 24;
 pub const DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: u64 = 60;
@@ -61,7 +87,10 @@ pub const DEFAULT_AUTO_UPDATE_ENABLED: bool = true;
 pub const DEFAULT_UPDATE_CHANNEL: &str = "stable";
 pub const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
 pub const DEFAULT_UPDATE_REPO: &str = "sunstrikes/agy-memory";
-pub const DEFAULT_PHASE1_MAX_CHARS: usize = 120_000;
+/// Fits comfortably inside a single `read_file` window (46,080 bytes / 800 lines) with prompt framing.
+pub const DEFAULT_PHASE1_MAX_CHARS: usize = 42_000;
+/// Larger per-session UTF-8 byte budget used when Phase 1 runs directly against a gateway API (no `read_file` cap).
+pub const DEFAULT_PHASE1_GATEWAY_MAX_BYTES: usize = 100_000;
 /// Unfinished consolidation runs started within this window suppress auto-triggers.
 pub const IN_FLIGHT_RUN_WINDOW_MINUTES: i64 = 30;
 
@@ -114,6 +143,98 @@ fn default_update_channel() -> String {
 }
 fn default_update_interval_hours() -> u64 {
     DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+}
+fn default_phase1_backend() -> String {
+    BACKEND_NATIVE.to_string()
+}
+fn default_phase1_model() -> String {
+    DEFAULT_PHASE1_MODEL.to_string()
+}
+fn default_phase1_gateway_url() -> String {
+    DEFAULT_PHASE1_GATEWAY_URL.to_string()
+}
+fn default_phase1_gateway_protocol() -> String {
+    DEFAULT_PHASE1_GATEWAY_PROTOCOL.to_string()
+}
+fn default_phase1_disable_thinking() -> bool {
+    DEFAULT_PHASE1_DISABLE_THINKING
+}
+fn default_phase1_concurrency() -> usize {
+    DEFAULT_PHASE1_CONCURRENCY
+}
+fn default_phase1_fallback_to_native() -> bool {
+    DEFAULT_PHASE1_FALLBACK_TO_NATIVE
+}
+
+pub fn normalize_phase1_backend(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "native" | "gemini" | "subagent" => Some(BACKEND_NATIVE),
+        "gateway" | "api" => Some(BACKEND_GATEWAY),
+        _ => None,
+    }
+}
+
+pub fn normalize_phase1_protocol(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "anthropic_messages" | "anthropic" | "messages" => Some(PROTOCOL_ANTHROPIC_MESSAGES),
+        "openai_responses" | "open_ai_responses" | "responses" => Some(PROTOCOL_OPENAI_RESPONSES),
+        "openai_chat" | "chat_completions" | "openai_chat_completions" | "openai" => Some(PROTOCOL_OPENAI_CHAT),
+        _ => None,
+    }
+}
+
+pub fn is_valid_env_var_name(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Phase1ConfigData {
+    /// `"native"` (Antigravity / Gemini stripped subagent) or `"gateway"` (direct gateway HTTP API).
+    #[serde(default = "default_phase1_backend")]
+    pub backend: String,
+    /// Native Antigravity / Gemini model used in `"native"` mode (or fallback).
+    #[serde(default = "default_phase1_model")]
+    pub native_model: String,
+    /// Gateway base URL (e.g. `http://127.0.0.1:8241`).
+    #[serde(default = "default_phase1_gateway_url")]
+    pub gateway_url: String,
+    /// Exact verbatim model ID selected by the user from the gateway's `/v1/models` list.
+    #[serde(default)]
+    pub gateway_model: String,
+    /// Wire protocol: `anthropic_messages` | `openai_responses` | `openai_chat`.
+    #[serde(default = "default_phase1_gateway_protocol")]
+    pub gateway_protocol: String,
+    /// Optional env var name holding a gateway API key (empty for local no-auth gateways like `codex-mixin`).
+    #[serde(default)]
+    pub gateway_api_key_env: String,
+    /// Disable extended thinking / use low reasoning effort for fast Phase 1 extraction.
+    #[serde(default = "default_phase1_disable_thinking")]
+    pub disable_thinking: bool,
+    /// Max parallel requests for `consolidate run-phase1` (`1..=8`).
+    #[serde(default = "default_phase1_concurrency")]
+    pub concurrency: usize,
+    /// When `true`, fall back to native stripped subagents if the gateway is unreachable.
+    #[serde(default = "default_phase1_fallback_to_native")]
+    pub fallback_to_native: bool,
+}
+
+impl Default for Phase1ConfigData {
+    fn default() -> Self {
+        Self {
+            backend: BACKEND_NATIVE.to_string(),
+            native_model: DEFAULT_PHASE1_MODEL.to_string(),
+            gateway_url: DEFAULT_PHASE1_GATEWAY_URL.to_string(),
+            gateway_model: String::new(),
+            gateway_protocol: DEFAULT_PHASE1_GATEWAY_PROTOCOL.to_string(),
+            gateway_api_key_env: String::new(),
+            disable_thinking: DEFAULT_PHASE1_DISABLE_THINKING,
+            concurrency: DEFAULT_PHASE1_CONCURRENCY,
+            fallback_to_native: DEFAULT_PHASE1_FALLBACK_TO_NATIVE,
+        }
+    }
 }
 
 pub fn normalize_update_channel(raw: &str) -> Option<&'static str> {
@@ -189,6 +310,8 @@ pub struct ConfigData {
     #[serde(default)]
     pub manual_consolidate: ManualConsolidateData,
     #[serde(default)]
+    pub phase1: Phase1ConfigData,
+    #[serde(default)]
     pub update: UpdateConfigData,
 }
 
@@ -201,6 +324,8 @@ pub struct PersistedConfigFile {
     #[serde(default)]
     pub manual_consolidate: ManualConsolidateData,
     #[serde(default)]
+    pub phase1: Phase1ConfigData,
+    #[serde(default)]
     pub update: UpdateConfigData,
 }
 
@@ -210,6 +335,7 @@ impl From<&ConfigData> for PersistedConfigFile {
             version: CONFIG_VERSION,
             auto_consolidate: data.auto_consolidate.clone(),
             manual_consolidate: data.manual_consolidate.clone(),
+            phase1: data.phase1.clone(),
             update: data.update.clone(),
         }
     }
@@ -220,6 +346,7 @@ impl From<PersistedConfigFile> for ConfigData {
         Self {
             auto_consolidate: file.auto_consolidate,
             manual_consolidate: file.manual_consolidate,
+            phase1: file.phase1,
             update: file.update,
         }
     }
@@ -317,6 +444,36 @@ fn sanitize_loaded_config(mut data: ConfigData) -> ConfigData {
     } else {
         data.manual_consolidate.model = manual_model;
     }
+    data.phase1.backend = normalize_phase1_backend(&data.phase1.backend)
+        .unwrap_or(BACKEND_NATIVE)
+        .to_string();
+    let p1_native = data.phase1.native_model.trim().to_string();
+    if p1_native.is_empty() || p1_native.chars().any(char::is_control) {
+        data.phase1.native_model = DEFAULT_PHASE1_MODEL.to_string();
+    } else {
+        data.phase1.native_model = p1_native;
+    }
+    let gw_url = data.phase1.gateway_url.trim().to_string();
+    if gw_url.is_empty() || gw_url.chars().any(char::is_control) {
+        data.phase1.gateway_url = DEFAULT_PHASE1_GATEWAY_URL.to_string();
+    } else {
+        data.phase1.gateway_url = gw_url;
+    }
+    data.phase1.gateway_model = if data.phase1.gateway_model.chars().any(char::is_control) {
+        String::new()
+    } else {
+        data.phase1.gateway_model.trim().to_string()
+    };
+    data.phase1.gateway_protocol = normalize_phase1_protocol(&data.phase1.gateway_protocol)
+        .unwrap_or(DEFAULT_PHASE1_GATEWAY_PROTOCOL)
+        .to_string();
+    let key_env = data.phase1.gateway_api_key_env.trim().to_string();
+    data.phase1.gateway_api_key_env = if key_env.is_empty() || is_valid_env_var_name(&key_env) {
+        key_env
+    } else {
+        String::new()
+    };
+    data.phase1.concurrency = data.phase1.concurrency.clamp(1, MAX_PHASE1_CONCURRENCY);
     data.update.channel = normalize_update_channel(&data.update.channel)
         .unwrap_or(DEFAULT_UPDATE_CHANNEL)
         .to_string();
@@ -339,6 +496,42 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
     if data.auto_consolidate.min_sessions < 1 {
         bail!("auto_consolidate.min_sessions must be >= 1");
     }
+    let Some(backend) = normalize_phase1_backend(&data.phase1.backend) else {
+        bail!("phase1.backend must be `native` or `gateway`");
+    };
+    let native_model = data.phase1.native_model.trim();
+    if native_model.is_empty() || native_model.len() > 200 || native_model.chars().any(char::is_control) {
+        bail!("phase1.native_model must be a non-empty single-line string (<= 200 chars)");
+    }
+    let Some(gateway_protocol) = normalize_phase1_protocol(&data.phase1.gateway_protocol) else {
+        bail!("phase1.gateway_protocol must be `anthropic_messages`, `openai_responses`, or `openai_chat`");
+    };
+    let gateway_url = data.phase1.gateway_url.trim();
+    let gateway_model = data.phase1.gateway_model.trim();
+    if gateway_model.len() > 200 || gateway_model.chars().any(char::is_control) {
+        bail!("phase1.gateway_model must be a single-line string (<= 200 chars)");
+    }
+    if !gateway_url.is_empty()
+        && ((!gateway_url.starts_with("http://") && !gateway_url.starts_with("https://"))
+            || gateway_url.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        bail!("phase1.gateway_url must be a valid http:// or https:// URL without spaces");
+    }
+    if backend == BACKEND_GATEWAY {
+        if gateway_url.is_empty() {
+            bail!("phase1.gateway_url is required when phase1.backend is `gateway`");
+        }
+        if gateway_model.is_empty() {
+            bail!("phase1.gateway_model is required when phase1.backend is `gateway` (connect to gateway and select a model)");
+        }
+    }
+    let gateway_api_key_env = data.phase1.gateway_api_key_env.trim();
+    if !gateway_api_key_env.is_empty() && !is_valid_env_var_name(gateway_api_key_env) {
+        bail!("phase1.gateway_api_key_env must be an environment variable name (e.g. DEEPSEEK_API_KEY), not a raw secret key");
+    }
+    if data.phase1.concurrency < 1 || data.phase1.concurrency > MAX_PHASE1_CONCURRENCY {
+        bail!("phase1.concurrency must be between 1 and {MAX_PHASE1_CONCURRENCY}");
+    }
     let Some(channel) = normalize_update_channel(&data.update.channel) else {
         bail!("update.channel must be `stable` or `beta`");
     };
@@ -354,6 +547,21 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
         },
         manual_consolidate: ManualConsolidateData {
             model: manual_model.to_string(),
+        },
+        phase1: Phase1ConfigData {
+            backend: backend.to_string(),
+            native_model: native_model.to_string(),
+            gateway_url: if gateway_url.is_empty() {
+                DEFAULT_PHASE1_GATEWAY_URL.to_string()
+            } else {
+                gateway_url.to_string()
+            },
+            gateway_model: gateway_model.to_string(),
+            gateway_protocol: gateway_protocol.to_string(),
+            gateway_api_key_env: gateway_api_key_env.to_string(),
+            disable_thinking: data.phase1.disable_thinking,
+            concurrency: data.phase1.concurrency,
+            fallback_to_native: data.phase1.fallback_to_native,
         },
         update: UpdateConfigData {
             auto_enabled: data.update.auto_enabled,
@@ -443,6 +651,76 @@ where
             );
         }
     }
+    if let Some(raw) = env_get(ENV_PHASE1_BACKEND)
+        && let Some(backend) = normalize_phase1_backend(&raw)
+    {
+        effective.phase1.backend = backend.to_string();
+        env_overrides.insert(
+            "phase1.backend".to_string(),
+            EnvOverride { env_var: ENV_PHASE1_BACKEND.to_string(), value: backend.to_string() },
+        );
+    }
+    if let Some(raw) = env_get(ENV_PHASE1_MODEL) {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+            effective.phase1.native_model = trimmed.clone();
+            env_overrides.insert(
+                "phase1.native_model".to_string(),
+                EnvOverride { env_var: ENV_PHASE1_MODEL.to_string(), value: trimmed },
+            );
+        }
+    }
+    if let Some(raw) = env_get(ENV_PHASE1_GATEWAY_URL) {
+        let trimmed = raw.trim().to_string();
+        if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+            && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            effective.phase1.gateway_url = trimmed.clone();
+            env_overrides.insert(
+                "phase1.gateway_url".to_string(),
+                EnvOverride { env_var: ENV_PHASE1_GATEWAY_URL.to_string(), value: trimmed },
+            );
+        }
+    }
+    if let Some(raw) = env_get(ENV_PHASE1_GATEWAY_MODEL) {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+            effective.phase1.gateway_model = trimmed.clone();
+            env_overrides.insert(
+                "phase1.gateway_model".to_string(),
+                EnvOverride { env_var: ENV_PHASE1_GATEWAY_MODEL.to_string(), value: trimmed },
+            );
+        }
+    }
+    if let Some(raw) = env_get(ENV_PHASE1_GATEWAY_PROTOCOL)
+        && let Some(proto) = normalize_phase1_protocol(&raw)
+    {
+        effective.phase1.gateway_protocol = proto.to_string();
+        env_overrides.insert(
+            "phase1.gateway_protocol".to_string(),
+            EnvOverride { env_var: ENV_PHASE1_GATEWAY_PROTOCOL.to_string(), value: proto.to_string() },
+        );
+    }
+    if let Some(raw) = env_get(ENV_PHASE1_GATEWAY_API_KEY_ENV) {
+        let trimmed = raw.trim().to_string();
+        if is_valid_env_var_name(&trimmed) {
+            effective.phase1.gateway_api_key_env = trimmed.clone();
+            env_overrides.insert(
+                "phase1.gateway_api_key_env".to_string(),
+                EnvOverride { env_var: ENV_PHASE1_GATEWAY_API_KEY_ENV.to_string(), value: trimmed },
+            );
+        }
+    }
+    if let Some(raw) = env_get(ENV_PHASE1_CONCURRENCY)
+        && let Ok(val) = raw.trim().parse::<usize>()
+        && (1..=MAX_PHASE1_CONCURRENCY).contains(&val)
+    {
+        effective.phase1.concurrency = val;
+        env_overrides.insert(
+            "phase1.concurrency".to_string(),
+            EnvOverride { env_var: ENV_PHASE1_CONCURRENCY.to_string(), value: val.to_string() },
+        );
+    }
     if let Some(raw) = env_get(ENV_AUTO_UPDATE) {
         effective.update.auto_enabled = parse_auto_consolidate_enabled(&raw);
         env_overrides.insert(
@@ -475,33 +753,11 @@ pub fn load_config_state(config_path: &Path) -> ConfigState {
     load_config_state_with_env(config_path, non_empty_env)
 }
 
-/// Ensure `<memory_root>/.gitignore` ignores `config.json` and `config.json.tmp`
-/// so configuration edits never pollute memory handbook git commits.
+/// Ensure `<memory_root>/.gitignore` ignores local config, update state, and lock files
+/// so runtime state never pollutes memory handbook git commits.
 pub fn ensure_config_gitignored(memory_root: &Path) -> Result<()> {
-    let gitignore_path = memory_root.join(".gitignore");
-    let mut existing = match fs::read_to_string(&gitignore_path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            "state.db*\n.staging/\nphase2_workspace_diff.md\n".to_string()
-        }
-        Err(err) => return Err(err).with_context(|| format!("read {}", gitignore_path.display())),
-    };
-    let mut changed = !gitignore_path.exists();
-    for entry in [CONFIG_FILENAME, CONFIG_TMP_FILENAME, "update-state.json*", "update.lock", "*.lock"] {
-        let already = existing.lines().any(|line| line.trim() == entry);
-        if !already {
-            if !existing.is_empty() && !existing.ends_with('\n') {
-                existing.push('\n');
-            }
-            existing.push_str(entry);
-            existing.push('\n');
-            changed = true;
-        }
-    }
-    if changed {
-        fs::write(&gitignore_path, existing).with_context(|| format!("write {}", gitignore_path.display()))?;
-    }
-    Ok(())
+    codex_memory_core::workspace::ensure_default_gitignore(memory_root)
+        .with_context(|| format!("update {}/.gitignore", memory_root.display()))
 }
 
 /// Validate and atomically write `<memory_root>/config.json` (`config.json.tmp` -> `rename`).
@@ -538,14 +794,20 @@ pub struct Ctx {
     pub engram_bin_override: Option<PathBuf>,
     /// Automatic threshold-triggered background consolidation knobs.
     pub auto_consolidate: AutoConsolidateConfig,
-    /// Effective model used for manual `/consolidate-memory` runs.
+    /// Effective model used for manual `/consolidate-memory` Phase 2 consolidation.
     pub manual_model: String,
+    /// Effective model used for native Phase 1 extraction (mirrors `phase1.native_model`).
+    pub phase1_model: String,
+    /// Effective Phase 1 extraction backend config (`native` vs `gateway`).
+    pub phase1: Phase1ConfigData,
     /// Auto-update preferences.
     pub auto_update: UpdateConfigData,
     /// GitHub repo slug (`owner/repo`) for self-updates.
     pub update_repo: String,
-    /// Max rendered transcript chars per Phase 1 session.
+    /// Max rendered transcript UTF-8 bytes per Phase 1 session (native mode default, or env override).
     pub phase1_max_chars: usize,
+    /// Whether `AGY_MEMORY_PHASE1_MAX_CHARS` was explicitly set by the caller.
+    pub phase1_max_chars_explicit: bool,
     pub now: DateTime<Utc>,
 }
 
@@ -583,6 +845,7 @@ impl Ctx {
             && val >= 2_000
         {
             ctx.phase1_max_chars = val;
+            ctx.phase1_max_chars_explicit = true;
         }
         let cfg_state = load_config_state(&ctx.config_path());
         ctx.apply_config_state(&cfg_state);
@@ -606,12 +869,15 @@ impl Ctx {
             engram_bin_override: None,
             auto_consolidate: AutoConsolidateConfig::default(),
             manual_model: DEFAULT_MANUAL_MODEL.to_string(),
+            phase1_model: DEFAULT_PHASE1_MODEL.to_string(),
+            phase1: Phase1ConfigData::default(),
             auto_update: UpdateConfigData {
                 auto_enabled: false,
                 ..UpdateConfigData::default()
             },
             update_repo: DEFAULT_UPDATE_REPO.to_string(),
             phase1_max_chars: DEFAULT_PHASE1_MAX_CHARS,
+            phase1_max_chars_explicit: false,
             now: Utc::now(),
         };
         ctx.apply_config_state(&cfg_state);
@@ -630,7 +896,22 @@ impl Ctx {
             cooldown_minutes: state.cooldown_minutes,
         };
         self.manual_model = state.effective.manual_consolidate.model.clone();
+        self.phase1 = state.effective.phase1.clone();
+        self.phase1_model = state.effective.phase1.native_model.clone();
         self.auto_update = state.effective.update.clone();
+    }
+
+    /// Effective per-session UTF-8 byte ceiling for Phase 1 staging:
+    /// respects explicit `AGY_MEMORY_PHASE1_MAX_CHARS`, otherwise uses 100 KB in
+    /// direct gateway mode (no `read_file` limit) and 42 KB in native subagent mode.
+    pub fn effective_phase1_max_bytes(&self) -> usize {
+        if self.phase1_max_chars_explicit {
+            self.phase1_max_chars
+        } else if self.phase1.backend == BACKEND_GATEWAY {
+            DEFAULT_PHASE1_GATEWAY_MAX_BYTES
+        } else {
+            self.phase1_max_chars
+        }
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -772,6 +1053,17 @@ mod tests {
             manual_consolidate: ManualConsolidateData {
                 model: "Gemini Neon (High)".into(),
             },
+            phase1: Phase1ConfigData {
+                backend: BACKEND_GATEWAY.into(),
+                native_model: "Gemini Helium (Low)".into(),
+                gateway_url: "http://127.0.0.1:8241".into(),
+                gateway_model: "deepseek-flash-example".into(),
+                gateway_protocol: PROTOCOL_ANTHROPIC_MESSAGES.into(),
+                gateway_api_key_env: String::new(),
+                disable_thinking: true,
+                concurrency: 6,
+                fallback_to_native: true,
+            },
             update: UpdateConfigData {
                 auto_enabled: false,
                 channel: "beta".into(),
@@ -824,8 +1116,28 @@ mod tests {
         let mut bad = custom.clone();
         bad.auto_consolidate.min_sessions = 0;
         assert!(save_config_data(&mem_root, &bad).is_err());
-        let mut bad_model = custom;
+        let mut bad_model = custom.clone();
         bad_model.manual_consolidate.model = "   ".into();
         assert!(save_config_data(&mem_root, &bad_model).is_err());
+
+        // Phase 1 gateway mode requires an exact gateway_model and rejects raw secrets in api_key_env.
+        let mut bad_gw_empty = custom.clone();
+        bad_gw_empty.phase1.gateway_model = " ".into();
+        assert!(save_config_data(&mem_root, &bad_gw_empty).is_err());
+
+        let mut bad_gw_key = custom.clone();
+        bad_gw_key.phase1.gateway_api_key_env = "sk-proj-secret123".into();
+        assert!(save_config_data(&mem_root, &bad_gw_key).is_err());
+
+        // Native mode allows empty gateway_model and preserves user's gateway_url.
+        let mut native_ok = custom;
+        native_ok.phase1.backend = BACKEND_NATIVE.into();
+        native_ok.phase1.gateway_model = String::new();
+        assert!(save_config_data(&mem_root, &native_ok).is_ok());
+
+        // Legacy config.json without `phase1` deserializes cleanly to defaults.
+        fs::write(&cfg_path, r#"{"version":1,"auto_consolidate":{"enabled":true,"model":"Gemini Helium (Low)","min_sessions":5,"max_hours":24},"manual_consolidate":{"model":"Gemini Helium (Medium)"}}"#).unwrap();
+        let legacy = load_config_state_with_env(&cfg_path, |_| None);
+        assert_eq!(legacy.effective.phase1, Phase1ConfigData::default());
     }
 }

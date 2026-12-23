@@ -1799,6 +1799,21 @@ pub fn get_config(ctx: &Ctx) -> ConfigState {
     load_config_state(&ctx.config_path())
 }
 
+pub fn fetch_gateway_models(
+    ctx: &Ctx,
+    gateway_url: Option<&str>,
+    gateway_api_key_env: Option<&str>,
+) -> crate::gateway::GatewayProbeResult {
+    let url = gateway_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ctx.phase1.gateway_url);
+    let key_env = gateway_api_key_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    crate::gateway::probe_gateway(url, key_env)
+}
+
 pub fn save_config(ctx: &Ctx, data: &ConfigData) -> Result<Value> {
     save_config_data(&ctx.memory_root, data)?;
     let state = load_config_state(&ctx.config_path());

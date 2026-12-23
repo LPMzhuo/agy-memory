@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use agy_memory_cli::config::Ctx;
 use agy_memory_cli::consolidate::{self, PrepareOpts};
+use agy_memory_cli::gateway;
 use agy_memory_cli::hooks::{HookKind, run_hook_stdio};
 use agy_memory_cli::mcp_ui;
 use agy_memory_cli::repo_id::resolve_repo;
@@ -44,6 +45,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect external/local LLM gateways and fetch their exact available models.
+    Gateway {
+        #[command(subcommand)]
+        action: GatewayAction,
+    },
     /// Run the MCP App stdio server (memory dashboard UI + app-only tools).
     McpUi,
     /// Check for or apply updates for agy-memory and optionally engram.
@@ -69,6 +75,19 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum GatewayAction {
+    /// Connect to a gateway endpoint and fetch its live `/v1/models` catalog verbatim.
+    Models {
+        /// Gateway base URL (defaults to `phase1.gateway_url` in config.json).
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional environment variable name providing the API key.
+        #[arg(long)]
+        api_key_env: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ConsolidateStep {
     /// Select eligible sessions + new Engram observations and stage Phase 1 inputs.
     Prepare {
@@ -87,6 +106,15 @@ enum ConsolidateStep {
         /// Consider sessions from every repository, not only the current one.
         #[arg(long)]
         all_repos: bool,
+    },
+    /// Run Phase 1 extraction directly via the configured gateway API (or report native subagent fallback).
+    #[command(name = "run-phase1")]
+    RunPhase1 {
+        #[arg(long)]
+        run_id: String,
+        /// Optional concurrency override (`1..=8`).
+        #[arg(long)]
+        concurrency: Option<usize>,
     },
     /// Ingest Phase 1 JSON results, rebuild raw memories and write the Phase 2 diff.
     #[command(name = "apply-phase1")]
@@ -172,6 +200,17 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        Command::Gateway { action } => match action {
+            GatewayAction::Models { url, api_key_env } => {
+                let target_url = url.as_deref().unwrap_or(&ctx.phase1.gateway_url);
+                let key_env = api_key_env.as_deref().or_else(|| {
+                    (!ctx.phase1.gateway_api_key_env.trim().is_empty())
+                        .then_some(ctx.phase1.gateway_api_key_env.as_str())
+                });
+                let res = gateway::probe_gateway(target_url, key_env);
+                ("gateway models", Ok(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+            }
+        },
         Command::McpUi => {
             if let Err(err) = mcp_ui::run_stdio_server(&ctx) {
                 eprintln!("agy-memory mcp-ui: {err:#}");
@@ -215,6 +254,9 @@ fn main() -> ExitCode {
                     all_repos,
                 };
                 ("consolidate prepare", consolidate::prepare(&ctx, &opts))
+            }
+            ConsolidateStep::RunPhase1 { run_id, concurrency } => {
+                ("consolidate run-phase1", consolidate::run_phase1(&ctx, &run_id, concurrency))
             }
             ConsolidateStep::ApplyPhase1 { run_id, input } => {
                 ("consolidate apply-phase1", consolidate::apply_phase1(&ctx, &run_id, &input))

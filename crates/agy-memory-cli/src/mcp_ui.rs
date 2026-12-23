@@ -275,6 +275,23 @@ fn tool_definitions() -> Value {
                                     "model": { "type": "string" }
                                 }
                             },
+                            "phase1": {
+                                "type": "object",
+                                "properties": {
+                                    "backend": { "type": "string", "enum": ["native", "gateway"] },
+                                    "native_model": { "type": "string" },
+                                    "gateway_url": { "type": "string" },
+                                    "gateway_model": { "type": "string" },
+                                    "gateway_protocol": {
+                                        "type": "string",
+                                        "enum": ["anthropic_messages", "openai_responses", "openai_chat"]
+                                    },
+                                    "gateway_api_key_env": { "type": "string" },
+                                    "disable_thinking": { "type": "boolean" },
+                                    "concurrency": { "type": "integer", "minimum": 1, "maximum": 8 },
+                                    "fallback_to_native": { "type": "boolean" }
+                                }
+                            },
                             "update": {
                                 "type": "object",
                                 "properties": {
@@ -285,6 +302,19 @@ fn tool_definitions() -> Value {
                             }
                         }
                     }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_fetch_gateway_models",
+            "description": "Connect to a configured LLM gateway (e.g. codex-mixin) and fetch its live /v1/models catalog verbatim.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "gateway_url": { "type": "string" },
+                    "gateway_api_key_env": { "type": "string" }
                 },
                 "additionalProperties": false
             },
@@ -511,6 +541,20 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64
                 }
                 Err(err) => Ok(tool_err(format!("{err:#}"))),
             }
+        }
+        "ui_fetch_gateway_models" => {
+            let url = args.get("gateway_url").and_then(Value::as_str);
+            let key_env = args.get("gateway_api_key_env").and_then(Value::as_str);
+            let res = ui_backend::fetch_gateway_models(&live_ctx, url, key_env);
+            let msg = if res.ok {
+                format!("已连接网关 {}，获取到 {} 个可用模型。", res.endpoint, res.models.len())
+            } else {
+                format!(
+                    "连接网关失败：{}",
+                    res.error.as_deref().unwrap_or("unknown error")
+                )
+            };
+            Ok(tool_ok(msg, serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
         }
         "ui_check_update" => {
             let channel = args.get("channel").and_then(Value::as_str);
@@ -876,7 +920,7 @@ mod tests {
         // Tools list: open_memory_dashboard + 12 app-only ui_* tools.
         let tlist = handle_jsonrpc_message(&ctx, &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})).unwrap();
         let tools = tlist["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
 
         let open = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
         assert_eq!(open["_meta"]["ui"]["resourceUri"], UI_RESOURCE_URI);
@@ -886,7 +930,7 @@ mod tests {
         );
 
         let app_tools: Vec<&Value> = tools.iter().filter(|t| t["name"].as_str().unwrap().starts_with("ui_")).collect();
-        assert_eq!(app_tools.len(), 12);
+        assert_eq!(app_tools.len(), 13);
         for t in app_tools {
             assert_eq!(t["_meta"]["ui"]["visibility"], json!(["app"]), "{}", t["name"]);
         }

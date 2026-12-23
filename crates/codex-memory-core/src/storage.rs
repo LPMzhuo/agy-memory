@@ -7,7 +7,9 @@
 use crate::error::CoreError;
 use crate::phase1_output::Stage1Record;
 use crate::redact::estimate_tokens;
-use crate::workspace::{WORKSPACE_DIFF_FILENAME, remove_memory_symlinks};
+use crate::workspace::{
+    WORKSPACE_DIFF_FILENAME, ensure_default_gitignore, remove_memory_symlinks,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -119,14 +121,7 @@ impl MemoryPaths {
         let projects_dir = self.projects_dir();
         fs::create_dir_all(&projects_dir).map_err(|e| CoreError::io(&projects_dir, e))?;
 
-        let gitignore_path = self.root.join(".gitignore");
-        if !gitignore_path.exists() {
-            let default_ignore = format!(
-                "state.db*\n{STAGING_SUBDIR}/\n{WORKSPACE_DIFF_FILENAME}\nconfig.json\nconfig.json.tmp\nupdate-state.json*\nupdate.lock\n*.lock\n"
-            );
-            fs::write(&gitignore_path, default_ignore)
-                .map_err(|e| CoreError::io(&gitignore_path, e))?;
-        }
+        ensure_default_gitignore(&self.root)?;
 
         Ok(())
     }
@@ -585,5 +580,31 @@ mod tests {
         assert!(ignore.contains("update-state.json*"));
         assert!(ignore.contains("update.lock"));
         assert!(ignore.contains("*.lock"));
+    }
+
+    #[test]
+    fn ensure_root_layout_migrates_legacy_gitignore_idempotently() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join(".agy-memory");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(".gitignore"),
+            "state.db*\n.staging/\nphase2_workspace_diff.md\nmy-custom.log\n",
+        )
+        .unwrap();
+
+        let paths = MemoryPaths::new(&root);
+        paths.ensure_root_layout().unwrap();
+        let first = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(first.contains("my-custom.log"));
+        assert!(first.contains("config.json"));
+        assert!(first.contains("config.json.tmp"));
+        assert!(first.contains("update-state.json*"));
+        assert!(first.contains("update.lock"));
+        assert!(first.contains("*.lock"));
+
+        paths.ensure_root_layout().unwrap();
+        let second = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert_eq!(first, second);
     }
 }

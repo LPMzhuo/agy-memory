@@ -34,10 +34,10 @@ pub use storage::{
     truncate_memory_summary, validate_memory_summary, validate_memory_summary_strict,
 };
 pub use workspace::{
-    ChangeStatus, WORKSPACE_DIFF_FILENAME, WORKSPACE_DIFF_MAX_BYTES, WorkspaceChange,
-    WorkspaceDiff, commit_baseline, compute_workspace_diff, current_head_sha, ensure_git_repo,
-    generate_workspace_diff, has_workspace_changes, remove_memory_symlinks, remove_workspace_diff,
-    render_workspace_diff_file, reset_git_repository, restore_git_baseline,
-    validate_consolidation_workspace,
+    ChangeStatus, DEFAULT_GITIGNORE_ENTRIES, WORKSPACE_DIFF_FILENAME, WORKSPACE_DIFF_MAX_BYTES,
+    WorkspaceChange, WorkspaceDiff, commit_baseline, compute_workspace_diff, current_head_sha,
+    ensure_default_gitignore, ensure_git_repo, generate_workspace_diff, has_workspace_changes,
+    remove_memory_symlinks, remove_workspace_diff, render_workspace_diff_file,
+    reset_git_repository, restore_git_baseline, validate_consolidation_workspace,
 };
 pub use workspace_lock::MemoryWorkspaceLock;

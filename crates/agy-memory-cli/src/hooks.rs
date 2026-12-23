@@ -220,6 +220,13 @@ pub fn evaluate_auto_consolidate(
 }
 
 pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
+    // Codex parity (`use_memories = false`, `generate_memories = false` for child workers):
+    // subagent sessions must never receive `<agy-memory-context>` injections, trigger
+    // auto-consolidation, or inflate summary usage counts.
+    if is_subagent_session(input) {
+        return Ok(json!({}));
+    }
+
     let cwd = payload_cwd(input);
     let repo = cwd.as_deref().map(resolve_repo);
     let repo_id = repo.as_ref().map(|r| r.repo_id.clone());
@@ -229,7 +236,6 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let is_subagent = is_subagent_session(input);
 
     let global_path = ctx.global_dir().join("memory_summary.md");
     let global = read_summary(&global_path, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_GLOBAL_MAX_CHARS);
@@ -237,15 +243,15 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     let project = project_dir
         .as_ref()
         .and_then(|d| read_summary(&d.join("memory_summary.md"), DEFAULT_PROJECT_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS));
-    let backlog = if is_subagent || !ctx.auto_consolidate.enabled {
+    let backlog = if !ctx.auto_consolidate.enabled {
         0
     } else {
         count_backlog(ctx, repo_id.as_deref(), current, BACKLOG_WINDOW_DAYS)
     };
-    let auto_eval = evaluate_auto_consolidate(ctx, repo_id.as_deref(), backlog, is_subagent);
+    let auto_eval = evaluate_auto_consolidate(ctx, repo_id.as_deref(), backlog, false);
 
     // Fire-and-forget background update check for root sessions (never awaited, never slows hook).
-    if !is_subagent && ctx.auto_update.auto_enabled && crate::updater::is_background_check_due(ctx) {
+    if ctx.auto_update.auto_enabled && crate::updater::is_background_check_due(ctx) {
         spawn_background_update();
     }
 
@@ -791,7 +797,12 @@ mod tests {
         let ws = "/nonexistent/guard-ws";
         let repo = resolve_repo(Path::new(ws));
 
-        // 1) Subagent (rootConversationId != conversationId) never triggers and never writes cooldown.
+        // 1) Subagent (rootConversationId != conversationId) never receives memory summaries,
+        //    never triggers auto-consolidation, and never writes usage/cooldown DB rows.
+        fs::create_dir_all(later.global_dir()).unwrap();
+        fs::create_dir_all(later.project_dir(&repo.repo_id)).unwrap();
+        fs::write(later.global_dir().join("memory_summary.md"), "v1\n- Global pref\n").unwrap();
+        fs::write(later.project_dir(&repo.repo_id).join("memory_summary.md"), "v1\n- Repo fact\n").unwrap();
         let subagent_in = json!({
             "cwd": ws,
             "conversationId": "sub-1",
@@ -799,7 +810,9 @@ mod tests {
         })
         .to_string();
         assert_eq!(run_hook_on_input(HookKind::SessionStart, &subagent_in, &later), "{}");
-        assert!(!later.state_db_path().exists(), "subagent must not touch cooldown DB");
+        assert!(!later.state_db_path().exists(), "subagent must not touch usage/cooldown DB");
+        fs::remove_file(later.global_dir().join("memory_summary.md")).unwrap();
+        fs::remove_file(later.project_dir(&repo.repo_id).join("memory_summary.md")).unwrap();
 
         // 2) Disabled via config never triggers and never writes cooldown.
         let mut disabled = later.clone();

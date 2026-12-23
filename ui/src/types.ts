@@ -283,6 +283,44 @@ export interface UpdateApplyResult {
   message: string;
 }
 
+export type Phase1Backend = 'native' | 'gateway';
+export type Phase1GatewayProtocol = 'anthropic_messages' | 'openai_responses' | 'openai_chat';
+
+export interface Phase1ConfigData {
+  backend: Phase1Backend;
+  native_model: string;
+  gateway_url: string;
+  gateway_model: string;
+  gateway_protocol: Phase1GatewayProtocol;
+  gateway_api_key_env: string;
+  disable_thinking: boolean;
+  concurrency: number;
+  fallback_to_native: boolean;
+}
+
+export interface GatewayModelInfo {
+  id: string;
+  display_name?: string | null;
+  owned_by?: string | null;
+  raw_protocol?: string | null;
+  suggested_protocol: Phase1GatewayProtocol;
+  api_path?: string | null;
+  ratio?: string | null;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
+  supports_thinking?: boolean | null;
+  price_type?: string | null;
+}
+
+export interface GatewayProbeResult {
+  ok: boolean;
+  endpoint: string;
+  healthy: boolean;
+  latency_ms: number;
+  models: GatewayModelInfo[];
+  error?: string | null;
+}
+
 export interface ConfigData {
   auto_consolidate: {
     enabled: boolean;
@@ -293,6 +331,7 @@ export interface ConfigData {
   manual_consolidate: {
     model: string;
   };
+  phase1: Phase1ConfigData;
   update: UpdateConfigData;
 }
 
@@ -337,6 +376,17 @@ export const DEFAULT_CONFIG: ConfigData = {
   },
   manual_consolidate: {
     model: 'Gemini Helium (Medium)',
+  },
+  phase1: {
+    backend: 'native',
+    native_model: 'Gemini Helium (Low)',
+    gateway_url: 'http://127.0.0.1:8241',
+    gateway_model: '',
+    gateway_protocol: 'anthropic_messages',
+    gateway_api_key_env: '',
+    disable_thinking: true,
+    concurrency: 6,
+    fallback_to_native: true,
   },
   update: {
     auto_enabled: true,

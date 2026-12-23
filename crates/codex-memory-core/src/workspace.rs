@@ -17,8 +17,46 @@ pub const WORKSPACE_DIFF_FILENAME: &str = "phase2_workspace_diff.md";
 /// Maximum UTF-8 bytes of unified diff written into `phase2_workspace_diff.md`.
 pub const WORKSPACE_DIFF_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-const DEFAULT_GITIGNORE: &str =
-    "state.db*\n.staging/\nphase2_workspace_diff.md\nconfig.json\nconfig.json.tmp\nupdate-state.json*\nupdate.lock\n*.lock\n";
+/// Default `.gitignore` entries keeping local runtime state, locks, and scratch diffs out of git.
+pub const DEFAULT_GITIGNORE_ENTRIES: &[&str] = &[
+    "state.db*",
+    ".staging/",
+    WORKSPACE_DIFF_FILENAME,
+    "config.json",
+    "config.json.tmp",
+    "update-state.json*",
+    "update.lock",
+    "*.lock",
+];
+
+/// Creates `<root>/.gitignore` if missing, or appends any missing entries from
+/// [`DEFAULT_GITIGNORE_ENTRIES`] while preserving existing user entries.
+pub fn ensure_default_gitignore(root: &Path) -> Result<(), CoreError> {
+    let gitignore_path = root.join(".gitignore");
+    let existed = gitignore_path.exists();
+    let mut content = match fs::read_to_string(&gitignore_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(CoreError::io(&gitignore_path, err)),
+    };
+
+    let mut changed = !existed;
+    for entry in DEFAULT_GITIGNORE_ENTRIES {
+        if !content.lines().any(|line| line.trim() == *entry) {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(entry);
+            content.push('\n');
+            changed = true;
+        }
+    }
+
+    if changed {
+        fs::write(&gitignore_path, content).map_err(|e| CoreError::io(&gitignore_path, e))?;
+    }
+    Ok(())
+}
 
 /// File change status relative to the previous memory git baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,11 +116,8 @@ pub fn ensure_git_repo(root: &Path) -> Result<(), CoreError> {
 
     remove_workspace_diff(root)?;
 
+    ensure_default_gitignore(root)?;
     let gitignore_path = root.join(".gitignore");
-    if !gitignore_path.exists() {
-        fs::write(&gitignore_path, DEFAULT_GITIGNORE)
-            .map_err(|e| CoreError::io(&gitignore_path, e))?;
-    }
 
     if !is_own_valid_git_repo(root) {
         let dot_git = root.join(".git");
@@ -168,9 +203,28 @@ pub fn compute_workspace_diff(root: &Path) -> Result<WorkspaceDiff, CoreError> {
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     untracked_paths.sort();
 
+    // Codex V2 diff hygiene: when a project scope already has added/modified
+    // `rollout_summaries/*.md` in this diff, omit its redundant `raw_memories.md`
+    // unified diff hunks (keeping `raw_memories.md` in `changes` / `## Status` and
+    // always keeping `global/raw_memories.md` which carries concise global prefs).
+    let omit_raw_diff = redundant_project_raw_memory_paths(&changes);
+
     let mut unified_diff = String::new();
     if current_head_sha(root)?.is_some() {
-        let tracked_diff = run_git(root, &["diff", "--no-color", "HEAD"])?;
+        let mut diff_args: Vec<String> = vec![
+            "diff".into(),
+            "--no-color".into(),
+            "HEAD".into(),
+        ];
+        if !omit_raw_diff.is_empty() {
+            diff_args.push("--".into());
+            diff_args.push(".".into());
+            for path in &omit_raw_diff {
+                diff_args.push(format!(":(exclude){path}"));
+            }
+        }
+        let arg_refs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
+        let tracked_diff = run_git(root, &arg_refs)?;
         if !tracked_diff.is_empty() {
             unified_diff.push_str(&tracked_diff);
             if !unified_diff.ends_with('\n') {
@@ -180,13 +234,51 @@ pub fn compute_workspace_diff(root: &Path) -> Result<WorkspaceDiff, CoreError> {
     }
 
     for rel_path in &untracked_paths {
+        if omit_raw_diff.contains(rel_path) {
+            continue;
+        }
         append_untracked_file_diff(root, rel_path, &mut unified_diff)?;
+    }
+
+    for omitted in &omit_raw_diff {
+        let _ = writeln!(
+            unified_diff,
+            "# omitted redundant unified diff for {omitted} (already covered by rollout_summaries/)"
+        );
     }
 
     Ok(WorkspaceDiff {
         changes,
         unified_diff,
     })
+}
+
+/// Identifies `projects/<scope>/raw_memories.md` paths whose unified diff body is
+/// redundant because the same project scope already has added/modified files under
+/// `projects/<scope>/rollout_summaries/*.md` in the same diff.
+fn redundant_project_raw_memory_paths(changes: &[WorkspaceChange]) -> BTreeSet<String> {
+    let mut project_scopes_with_rollouts = BTreeSet::new();
+    let mut project_raw_paths = BTreeSet::new();
+    for change in changes {
+        if change.status == ChangeStatus::Deleted {
+            continue;
+        }
+        let parts: Vec<&str> = change.path.split('/').collect();
+        match parts.as_slice() {
+            ["projects", scope, "rollout_summaries", name] if name.ends_with(".md") => {
+                project_scopes_with_rollouts.insert((*scope).to_string());
+            }
+            ["projects", scope, "raw_memories.md"] => {
+                project_raw_paths.insert(((*scope).to_string(), change.path.clone()));
+            }
+            _ => {}
+        }
+    }
+    project_raw_paths
+        .into_iter()
+        .filter(|(scope, _)| project_scopes_with_rollouts.contains(scope))
+        .map(|(_, path)| path)
+        .collect()
 }
 
 /// Computes the workspace diff against the last baseline commit and writes
@@ -292,11 +384,7 @@ pub fn reset_git_repository(root: &Path, message: &str) -> Result<Option<String>
         }
     }
 
-    let gitignore_path = root.join(".gitignore");
-    if !gitignore_path.exists() {
-        fs::write(&gitignore_path, DEFAULT_GITIGNORE)
-            .map_err(|e| CoreError::io(&gitignore_path, e))?;
-    }
+    ensure_default_gitignore(root)?;
 
     run_git(root, &["init", "-b", "main"])?;
     run_git(root, &["config", "user.name", "agy-memory"])?;
@@ -400,28 +488,32 @@ pub fn validate_consolidation_workspace(
 
     let diff = compute_workspace_diff(root)?;
     let mut errors = Vec::new();
-    let mut scopes: BTreeSet<String> = BTreeSet::new();
-    scopes.insert("global".to_string());
+    let mut expected_scopes: BTreeSet<String> = BTreeSet::new();
+    expected_scopes.insert("global".to_string());
     if !repo_id.trim().is_empty() {
-        scopes.insert(repo_id.to_string());
+        expected_scopes.insert(repo_id.to_string());
     }
     for s in extra_scopes {
         if !s.trim().is_empty() {
-            scopes.insert(s.to_string());
+            expected_scopes.insert(s.to_string());
         }
     }
+    let mut scopes = expected_scopes.clone();
 
-    let mut scope_has_doc_changes: BTreeSet<String> = BTreeSet::new();
+    let mut scope_has_handbook_changes: BTreeSet<String> = BTreeSet::new();
+    let mut scope_has_raw_changes: BTreeSet<String> = BTreeSet::new();
     for change in &diff.changes {
         match is_whitelisted_handbook_path(&change.path) {
             Some(Some(scope)) => {
                 scopes.insert(scope.clone());
-                if change.status != ChangeStatus::Deleted
-                    && (change.path.ends_with("/MEMORY.md")
+                if change.status != ChangeStatus::Deleted {
+                    if change.path.ends_with("/MEMORY.md")
                         || change.path.ends_with("/memory_summary.md")
-                        || change.path.ends_with("/raw_memories.md"))
-                {
-                    scope_has_doc_changes.insert(scope);
+                    {
+                        scope_has_handbook_changes.insert(scope);
+                    } else if change.path.ends_with("/raw_memories.md") {
+                        scope_has_raw_changes.insert(scope);
+                    }
                 }
             }
             Some(None) => {}
@@ -443,13 +535,13 @@ pub fn validate_consolidation_workspace(
         };
         let summary_path = scope_dir.join("memory_summary.md");
         let memory_path = scope_dir.join("MEMORY.md");
-        let raw_path = scope_dir.join("raw_memories.md");
-        let must_exist = scope_has_doc_changes.contains(&scope)
+        let has_handbook_change = scope_has_handbook_changes.contains(&scope);
+        let has_expected_raw_change =
+            expected_scopes.contains(&scope) && scope_has_raw_changes.contains(&scope);
+        let must_exist = has_handbook_change
+            || has_expected_raw_change
             || summary_path.exists()
             || memory_path.exists();
-        if !must_exist && !raw_path.exists() {
-            continue;
-        }
         if !must_exist {
             continue;
         }
@@ -719,6 +811,37 @@ mod tests {
     }
 
     #[test]
+    fn omits_redundant_project_raw_memories_diff_when_rollout_summaries_present() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        ensure_git_repo(&root).unwrap();
+
+        fs::create_dir_all(root.join("global")).unwrap();
+        fs::create_dir_all(root.join("projects/demo__12345678/rollout_summaries")).unwrap();
+        fs::write(root.join("global/raw_memories.md"), "GLOBAL_PREF_MARKER\n").unwrap();
+        fs::write(
+            root.join("projects/demo__12345678/raw_memories.md"),
+            "DUPLICATE_PROJECT_RAW_BODY\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("projects/demo__12345678/rollout_summaries/2026-12-23_demo.md"),
+            "CANONICAL_ROLLOUT_SUMMARY\n",
+        )
+        .unwrap();
+
+        let (diff, _) = generate_workspace_diff(&root).unwrap();
+        assert!(
+            diff.changes.iter().any(|c| c.path == "projects/demo__12345678/raw_memories.md"),
+            "raw_memories.md must remain in Status list"
+        );
+        assert!(diff.unified_diff.contains("CANONICAL_ROLLOUT_SUMMARY"));
+        assert!(diff.unified_diff.contains("GLOBAL_PREF_MARKER"));
+        assert!(!diff.unified_diff.contains("DUPLICATE_PROJECT_RAW_BODY"));
+        assert!(diff.unified_diff.contains("omitted redundant unified diff for projects/demo__12345678/raw_memories.md"));
+    }
+
+    #[test]
     fn recovers_from_corrupt_git_dir() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("agy-memory");
@@ -831,6 +954,54 @@ mod tests {
         assert!(
             validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_ignores_unrelated_raw_only_scope_but_enforces_active_and_handbook_changes() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        ensure_git_repo(&root).unwrap();
+
+        let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- Item\n";
+        fs::create_dir_all(root.join("global")).unwrap();
+        fs::write(root.join("global/memory_summary.md"), valid_summary).unwrap();
+        fs::write(root.join("global/MEMORY.md"), "# Global\n- ok\n").unwrap();
+        fs::create_dir_all(root.join("projects/legacy__00000000")).unwrap();
+        fs::write(root.join("projects/legacy__00000000/raw_memories.md"), "old raw\n").unwrap();
+        commit_baseline(&root, "baseline with legacy raw-only project").unwrap().unwrap();
+
+        // Unrelated raw-only project modification does not force missing handbooks.
+        fs::write(root.join("projects/legacy__00000000/raw_memories.md"), "updated raw\n").unwrap();
+        assert!(
+            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+                .is_ok()
+        );
+
+        // If the unrelated scope IS in repo_id or extra_scopes, missing handbooks must fail.
+        let active_err = validate_consolidation_workspace(
+            &root,
+            "legacy__00000000",
+            TokenBudgets::default(),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(active_err.contains("legacy__00000000/MEMORY.md is missing"), "{active_err}");
+        assert!(
+            active_err.contains("legacy__00000000/memory_summary.md is missing"),
+            "{active_err}"
+        );
+
+        // Any scope editing MEMORY.md without memory_summary.md must still fail.
+        fs::write(root.join("projects/legacy__00000000/MEMORY.md"), "# Legacy\n").unwrap();
+        let partial_err =
+            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+                .unwrap_err()
+                .to_string();
+        assert!(
+            partial_err.contains("legacy__00000000/memory_summary.md is missing"),
+            "{partial_err}"
         );
     }
 }
