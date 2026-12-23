@@ -94,8 +94,7 @@ agy-memory/
 ├── rules/AGENTS.md                    # Always-on dual-layer read/write memory protocol
 ├── skills/consolidate-memory/SKILL.md # /consolidate-memory in-session orchestration skill
 ├── ui/                                # Single-file MCP App frontend (Vite + ext-apps -> ui/dist/index.html)
-├── upstream/                          # Pinned openai/codex memory snapshots & sync guide
-│   ├── codex/
+├── upstream/                          # Pinned openai/codex GitHub links & sync guide
 │   ├── codex-sync.json
 │   └── UPSTREAM_SYNC.md
 └── crates/
@@ -149,7 +148,7 @@ Expected `agy plugin list` components: `1 skill, 1 rule, 2 MCP servers, 1 hook` 
 
 ## Upstream Codex Memory Sync
 
-`crates/codex-memory-core/` intentionally mirrors `openai/codex` (`codex-rs/memories/`) with clean Antigravity decoupling so future upstream Codex memory improvements can be diffed and migrated systematically. See [`upstream/UPSTREAM_SYNC.md`](upstream/UPSTREAM_SYNC.md) and [`upstream/codex-sync.json`](upstream/codex-sync.json) for the pinned commit SHA, file mapping, and upgrade checklist.
+`crates/codex-memory-core/` intentionally mirrors [`openai/codex` (`codex-rs/memories/`)](https://github.com/openai/codex/tree/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories) with clean Antigravity decoupling without vendoring upstream source files. See [`upstream/UPSTREAM_SYNC.md`](upstream/UPSTREAM_SYNC.md) and [`upstream/codex-sync.json`](upstream/codex-sync.json) for the pinned commit SHA, GitHub links, file mapping, and upgrade checklist.
 
 ## License
 

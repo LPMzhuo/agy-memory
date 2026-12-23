@@ -162,14 +162,15 @@
 
 THIRD-PARTY ATTRIBUTION NOTICE
 
-This repository includes upstream reference snapshots, derived Rust modules,
-and adapted prompt templates originally authored by OpenAI in the `openai/codex`
-repository (`codex-rs/memories/`, Apache License 2.0):
+This repository includes derived Rust modules and adapted prompt templates
+originally authored by OpenAI in the `openai/codex` repository
+(`codex-rs/memories/`, Apache License 2.0):
 
   Upstream repository: https://github.com/openai/codex
+  Upstream subtree:    https://github.com/openai/codex/tree/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories
   Upstream license:    Apache-2.0
-  Pinned snapshot:     See `upstream/codex-sync.json`
+  Pinned metadata:     See `upstream/codex-sync.json`
 
-All unmodified upstream files are preserved under `upstream/codex/`.
 Adapted modules and prompt templates in `crates/codex-memory-core/` are
-clearly attributed and documented in `upstream/UPSTREAM_SYNC.md`.
+clearly attributed and linked to their pinned GitHub sources in
+`upstream/UPSTREAM_SYNC.md`.
