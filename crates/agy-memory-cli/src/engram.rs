@@ -20,8 +20,11 @@ use serde::{Deserialize, Serialize};
 /// Prefix of topic keys written by `consolidate finalize`; such observations
 /// are excluded when reading so consolidation never feeds on its own output.
 pub const CONSOLIDATED_TOPIC_PREFIX: &str = "consolidated/";
-/// Linux `MAX_ARG_STRLEN` is 128 KiB; stay well below it.
+/// Linux `MAX_ARG_STRLEN` is 128 KiB; Windows `CreateProcessW` limits command lines to ~32 KiB.
+#[cfg(not(windows))]
 const MAX_CONTENT_BYTES: usize = 100 * 1024;
+#[cfg(windows)]
+const MAX_CONTENT_BYTES: usize = 24 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EngramObservation {
@@ -312,10 +315,11 @@ pub fn engram_save(bin: &Path, data_dir: &Path, up: &EngramUpsert) -> Result<()>
     if let Some(scope) = &up.scope {
         cmd.arg("--scope").arg(scope);
     }
+    let fallback_dir = std::env::temp_dir();
     let output = cmd
         .env("ENGRAM_DATA_DIR", data_dir)
         .env("ENGRAM_NO_UPDATE_CHECK", "1")
-        .current_dir(data_dir.parent().filter(|p| p.is_dir()).unwrap_or(Path::new("/")))
+        .current_dir(data_dir.parent().filter(|p| p.is_dir()).unwrap_or(&fallback_dir))
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("spawn {}", bin.display()))?;
@@ -422,10 +426,11 @@ mod tests {
     /// Runs only when the real binary is installed; uses an isolated data dir.
     #[test]
     fn real_engram_cli_upsert_if_available() {
-        let bin = Path::new(crate::config::DEFAULT_ENGRAM_BIN);
+        let bin = crate::config::default_engram_bin();
         if !bin.is_file() {
             return;
         }
+        let bin = bin.as_path();
         let tmp = TempDir::new().unwrap();
         let data = tmp.path().join("engram");
         fs::create_dir_all(&data).unwrap();

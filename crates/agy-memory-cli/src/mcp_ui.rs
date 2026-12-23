@@ -12,8 +12,6 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -70,10 +68,22 @@ pub fn binary_runtime_status() -> Value {
         (true, Some("deleted"))
     } else if let (Some(running_path), Some(disk_path)) = (exe.as_ref(), target.as_ref()) {
         match (fs::metadata(running_path), fs::metadata(disk_path)) {
-            (Ok(r_meta), Ok(d_meta))
-                if r_meta.dev() != d_meta.dev() || r_meta.ino() != d_meta.ino() =>
-            {
-                (true, Some("replaced"))
+            (Ok(r_meta), Ok(d_meta)) => {
+                #[cfg(unix)]
+                let replaced = {
+                    use std::os::unix::fs::MetadataExt;
+                    r_meta.dev() != d_meta.dev() || r_meta.ino() != d_meta.ino()
+                };
+                #[cfg(not(unix))]
+                let replaced = {
+                    r_meta.len() != d_meta.len()
+                        || r_meta.modified().ok() != d_meta.modified().ok()
+                };
+                if replaced {
+                    (true, Some("replaced"))
+                } else {
+                    (false, None)
+                }
             }
             _ => (false, None),
         }
@@ -823,19 +833,49 @@ fn serve_io_with_restart<R: Read, W: Write>(
     Ok(None)
 }
 
-fn exec_restart(framing: Framing) -> io::Error {
+#[cfg(unix)]
+fn restart_self(framing: Framing) -> Option<io::Error> {
+    use std::os::unix::process::CommandExt;
     let target = match resolve_restart_binary() {
         Ok(p) => p,
-        Err(err) => return io::Error::other(format!("resolve restart binary: {err}")),
+        Err(err) => return Some(io::Error::other(format!("resolve restart binary: {err}"))),
     };
     let tag = match framing {
         Framing::ContentLength => "cl",
         Framing::NewlineJson => "nl",
     };
-    Command::new(target)
+    Some(
+        Command::new(target)
+            .arg("mcp-ui")
+            .env(ENV_MCP_UI_RESTARTED, tag)
+            .exec(),
+    )
+}
+
+#[cfg(not(unix))]
+fn restart_self(framing: Framing) -> Option<io::Error> {
+    let target = match resolve_restart_binary() {
+        Ok(p) => p,
+        Err(err) => return Some(io::Error::other(format!("resolve restart binary: {err}"))),
+    };
+    let tag = match framing {
+        Framing::ContentLength => "cl",
+        Framing::NewlineJson => "nl",
+    };
+    match Command::new(target)
         .arg("mcp-ui")
         .env(ENV_MCP_UI_RESTARTED, tag)
-        .exec()
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+    {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(io::Error::other(format!(
+            "restarted mcp-ui exited with status {status}"
+        ))),
+        Err(err) => Some(err),
+    }
 }
 
 /// Entrypoint for `agy-memory mcp-ui`.
@@ -864,10 +904,12 @@ pub fn run_stdio_server(ctx: &Ctx) -> Result<()> {
         let stdin = io::stdin();
         let stdout = io::stdout();
         match serve_io_with_restart(ctx, stdin.lock(), stdout.lock(), true)? {
-            Some(framing) => {
-                let err = exec_restart(framing);
-                eprintln!("agy-memory mcp-ui: in-place exec restart failed: {err}");
-            }
+            Some(framing) => match restart_self(framing) {
+                Some(err) => {
+                    eprintln!("agy-memory mcp-ui: restart failed: {err}");
+                }
+                None => return Ok(()),
+            },
             None => return Ok(()),
         }
     }

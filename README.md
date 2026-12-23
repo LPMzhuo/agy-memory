@@ -130,6 +130,29 @@ agy plugin list
 
 Expected `agy plugin list` components: `1 skill, 1 rule, 2 MCP servers, 1 hook` (`engram`, `memory-ui`).
 
+### Windows (Build & Install)
+
+1. **Prerequisites**: Install Rust stable (`1.89+`, `edition = "2024"`) with the `x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc` target.
+   - Tip: if linking on Windows 11 with an older MinGW-w64 GCC fails at runtime with `0xC0000139` (missing `WaitOnAddress` / `WakeByAddress*`), set:
+     ```powershell
+     $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-C link-self-contained=yes"
+     ```
+2. **Install `engram.exe`**: Download `engram_<ver>_windows_amd64.zip` and `checksums.txt` from `Gentleman-Programming/engram` releases (`v3.9.0+`), verify the SHA-256 hash (`Get-FileHash -Algorithm SHA256`), and extract `engram.exe` into your chosen install directory.
+3. **Test & Build `agy-memory.exe`**:
+   ```powershell
+   cargo test --workspace
+   cargo build --release -p agy-memory-cli
+   ```
+4. **Deploy the Antigravity Plugin**:
+   ```powershell
+   .\scripts\install.ps1 `
+     -InstallDir "<path-to-bin>" `
+     -DataDir "<path-to-agy-memory-data>" `
+     -EngramDataDir "<path-to-engram-data>" `
+     -DisableAutoConsolidate
+   ```
+   Pass `-Build` to run the release build inside the script, and omit `-DisableAutoConsolidate` if you want automatic background consolidation enabled. The script leaves `%USERPROFILE%\.gemini\config\config.json` untouched; enable the plugin via `customization://agy-memory`.
+
 ## Usage
 
 - **Check workspace memory status** (includes `auto_consolidate_due`, `auto_consolidate_reason`, and `last_auto_trigger_at` in both human and `--json` output):

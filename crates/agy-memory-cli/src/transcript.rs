@@ -233,20 +233,45 @@ pub fn parse_workspace_uris(raw: &str) -> Vec<PathBuf> {
     items.iter().filter_map(|s| uri_to_path(s)).collect()
 }
 
-/// `file:///a%20b` -> `/a b`; plain absolute paths pass through.
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+}
+
+/// `file:///a%20b` -> `/a b`, `file:///C%3A/a%20b` -> `C:\a b` (on Windows) / `C:/a b` (on Unix);
+/// plain absolute paths pass through.
 pub fn uri_to_path(s: &str) -> Option<PathBuf> {
     let s = s.trim();
-    let path = if let Some(rest) = s.strip_prefix("file://") {
+    let mut path = if let Some(rest) = s.strip_prefix("file://") {
         // Drop an optional authority (`file://localhost/abs`).
         let rest = if rest.starts_with('/') { rest } else { rest.find('/').map(|i| &rest[i..])? };
-        percent_decode(rest)
-    } else if s.starts_with('/') {
+        let decoded = percent_decode(rest);
+        if decoded.len() >= 4 && decoded.starts_with('/') && is_windows_drive_path(&decoded[1..]) {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    } else if s.starts_with('/') || is_windows_drive_path(s) {
         s.to_string()
     } else {
         return None;
     };
-    let trimmed = path.trim_end_matches('/');
-    Some(PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed }))
+    let is_drive = is_windows_drive_path(&path);
+    if is_drive && cfg!(windows) {
+        path = path.replace('/', "\\");
+    }
+    let trimmed = if is_drive {
+        let t = path.trim_end_matches(['/', '\\']);
+        if t.len() == 2 && t.ends_with(':') {
+            format!("{t}{}", if cfg!(windows) { '\\' } else { '/' })
+        } else {
+            t.to_string()
+        }
+    } else {
+        let t = path.trim_end_matches('/');
+        if t.is_empty() { "/".to_string() } else { t.to_string() }
+    };
+    Some(PathBuf::from(trimmed))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -369,12 +394,12 @@ pub fn infer_workspace_from_paths(paths: &[PathBuf], ignore: &[PathBuf], home: &
                 break;
             }
         }
-        if dir.as_os_str().is_empty() || dir == Path::new("/") || dir == home {
+        if dir.as_os_str().is_empty() || dir.parent().is_none() || dir == home {
             continue;
         }
         let root = dir_cache.entry(dir.clone()).or_insert_with(|| find_git_root(&dir)).clone();
         if let Some(root) = root
-            && root != home && root != Path::new("/") {
+            && root != home && root.parent().is_some() {
                 *counts.entry(root).or_default() += 1;
             }
     }
@@ -712,9 +737,14 @@ fn collect_path_hints(calls: &[Value], hints: &mut Vec<PathBuf>) {
             if lk == "commandline" || lk == "content" || lk.contains("message") || lk.contains("prompt") {
                 continue;
             }
+            let trimmed = value.trim().trim_end_matches(['"', '\'', ',', ';']);
             let first = value.split_whitespace().next().unwrap_or("");
-            if first.starts_with('/') && first.len() > 1 && hints.len() < 2000 {
-                hints.push(PathBuf::from(first.trim_end_matches(['"', '\'', ',', ';'])));
+            if hints.len() < 2000 {
+                if first.starts_with('/') && first.len() > 1 {
+                    hints.push(PathBuf::from(first.trim_end_matches(['"', '\'', ',', ';'])));
+                } else if is_windows_drive_path(trimmed) {
+                    hints.push(PathBuf::from(trimmed));
+                }
             }
         }
     }
@@ -1038,7 +1068,7 @@ mod tests {
         let ids: HashSet<_> = sessions.iter().map(|s| s.conversation_id.as_str()).collect();
         assert_eq!(ids, HashSet::from(["a", "b"]));
         let b = sessions.iter().find(|s| s.conversation_id == "b").unwrap();
-        assert!(b.app_data_dir.ends_with(".gemini/antigravity-cli"));
+        assert!(b.app_data_dir.ends_with(Path::new(".gemini").join("antigravity-cli")));
 
         let a = sessions.iter().find(|s| s.conversation_id == "a").unwrap().clone();
         let mut index = ConversationIndex::default();
@@ -1132,6 +1162,14 @@ mod tests {
         assert!(parse_workspace_uris("").is_empty());
         assert!(parse_workspace_uris("[\"relative\"]").is_empty());
         assert_eq!(uri_to_path("file:///x%2"), Some(PathBuf::from("/x%2")));
+        let expected_win = if cfg!(windows) {
+            PathBuf::from(r"C:\work\my repo")
+        } else {
+            PathBuf::from("C:/work/my repo")
+        };
+        assert_eq!(uri_to_path("file:///C%3A/work/my%20repo/"), Some(expected_win.clone()));
+        assert_eq!(uri_to_path("C:/work/my repo/"), Some(expected_win));
+        assert_eq!(uri_to_path(r"C:\work\repo\"), Some(PathBuf::from(r"C:\work\repo")));
     }
 
     #[test]

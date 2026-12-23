@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,8 +20,50 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+#[cfg(not(unix))]
+use crate::config::{Ctx, ensure_config_gitignored, normalize_update_channel};
+#[cfg(unix)]
 use crate::config::{Ctx, DEFAULT_ENGRAM_BIN, ensure_config_gitignored, normalize_update_channel};
 use crate::state_db::{now_rfc3339, parse_utc_timestamp};
+
+#[cfg(windows)]
+const AGY_MEMORY_BIN_NAME: &str = "agy-memory.exe";
+#[cfg(not(windows))]
+const AGY_MEMORY_BIN_NAME: &str = "agy-memory";
+#[cfg(windows)]
+const ENGRAM_BIN_NAME: &str = "engram.exe";
+#[cfg(not(windows))]
+const ENGRAM_BIN_NAME: &str = "engram";
+
+fn set_executable_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn default_engram_install_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            return dir.join(ENGRAM_BIN_NAME);
+        }
+        PathBuf::from(ENGRAM_BIN_NAME)
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(DEFAULT_ENGRAM_BIN)
+    }
+}
 
 pub const UPDATE_STATE_FILENAME: &str = "update-state.json";
 pub const UPDATE_STATE_TMP_FILENAME: &str = "update-state.json.tmp";
@@ -206,6 +249,7 @@ pub fn platform_asset_name() -> Result<&'static str> {
     match (env::consts::OS, env::consts::ARCH) {
         ("linux", "x86_64") => Ok("agy-memory-linux-x86_64.tar.gz"),
         ("macos", "aarch64") => Ok("agy-memory-darwin-arm64.tar.gz"),
+        ("windows", "x86_64") => Ok("agy-memory-windows-x86_64.zip"),
         (os, arch) => bail!("unsupported platform for prebuilt agy-memory update: {os}/{arch}"),
     }
 }
@@ -214,6 +258,7 @@ pub fn engram_asset_os_arch() -> Result<(&'static str, &'static str)> {
     let os = match env::consts::OS {
         "linux" => "linux",
         "macos" => "darwin",
+        "windows" => "windows",
         other => bail!("unsupported OS for engram update: {other}"),
     };
     let arch = match env::consts::ARCH {
@@ -222,6 +267,80 @@ pub fn engram_asset_os_arch() -> Result<(&'static str, &'static str)> {
         other => bail!("unsupported arch for engram update: {other}"),
     };
     Ok((os, arch))
+}
+
+fn is_zip_archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
+    if is_zip_archive(archive) {
+        #[cfg(windows)]
+        {
+            let tar_res = Command::new("tar")
+                .arg("-xf")
+                .arg(archive)
+                .arg("-C")
+                .arg(dest)
+                .status();
+            if let Ok(status) = tar_res
+                && status.success()
+            {
+                return Ok(());
+            }
+            let src_esc = archive.to_string_lossy().replace('\'', "''");
+            let dst_esc = dest.to_string_lossy().replace('\'', "''");
+            let ps_cmd = format!(
+                "Expand-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force"
+            );
+            let status = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                .status()
+                .context("spawn powershell Expand-Archive")?;
+            if !status.success() {
+                bail!("zip extraction failed for {}", archive.display());
+            }
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            let unzip_res = Command::new("unzip")
+                .arg("-oq")
+                .arg(archive)
+                .arg("-d")
+                .arg(dest)
+                .status();
+            if let Ok(status) = unzip_res
+                && status.success()
+            {
+                return Ok(());
+            }
+            let status = Command::new("tar")
+                .arg("-xf")
+                .arg(archive)
+                .arg("-C")
+                .arg(dest)
+                .status()
+                .context("spawn tar for zip extraction")?;
+            if !status.success() {
+                bail!("zip extraction failed for {}", archive.display());
+            }
+            return Ok(());
+        }
+    }
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest)
+        .status()
+        .context("spawn tar")?;
+    if !status.success() {
+        bail!("tar extraction failed for {}", archive.display());
+    }
+    Ok(())
 }
 
 pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
@@ -662,16 +781,30 @@ fn copy_file_atomic_exec(src: &Path, dst: &Path, executable: bool) -> Result<()>
         .parent()
         .ok_or_else(|| anyhow!("target path {} has no parent directory", dst.display()))?;
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        dst.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id()
-    ));
+    let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
     fs::copy(src, &tmp).with_context(|| format!("copy {} -> {}", src.display(), tmp.display()))?;
     if executable {
-        let mut perms = fs::metadata(&tmp)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmp, perms)?;
+        set_executable_permissions(&tmp)?;
+    }
+    #[cfg(windows)]
+    {
+        if dst.exists() {
+            let mut old = parent.join(format!("{file_name}.old"));
+            let _ = fs::remove_file(&old);
+            if old.exists() {
+                old = parent.join(format!("{file_name}.old-{}", std::process::id()));
+                let _ = fs::remove_file(&old);
+            }
+            fs::rename(dst, &old).with_context(|| format!("rename {} -> {}", dst.display(), old.display()))?;
+            if let Err(err) = fs::rename(&tmp, dst) {
+                let _ = fs::rename(&old, dst);
+                let _ = fs::remove_file(&tmp);
+                return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()));
+            }
+            let _ = fs::remove_file(&old);
+            return Ok(());
+        }
     }
     fs::rename(&tmp, dst).with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()))?;
     Ok(())
@@ -713,22 +846,12 @@ pub fn install_agy_memory_from_tarball(
     verify_file_sha256(tarball, expected_sha256)?;
 
     let stage = ScratchDir::new("agy-memory-stage")?;
-    let status = Command::new("tar")
-        .arg("-xzf")
-        .arg(tarball)
-        .arg("-C")
-        .arg(stage.path())
-        .status()
-        .context("spawn tar")?;
-    if !status.success() {
-        bail!("tar extraction failed for {}", tarball.display());
-    }
+    extract_archive(tarball, stage.path())?;
 
-    let staged_bin = find_extracted_file(stage.path(), "bin/agy-memory", "agy-memory")
-        .ok_or_else(|| anyhow!("release tarball missing bin/agy-memory"))?;
-    let mut perms = fs::metadata(&staged_bin)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&staged_bin, perms)?;
+    let expected_rel = format!("bin/{AGY_MEMORY_BIN_NAME}");
+    let staged_bin = find_extracted_file(stage.path(), &expected_rel, AGY_MEMORY_BIN_NAME)
+        .ok_or_else(|| anyhow!("release archive missing {expected_rel}"))?;
+    set_executable_permissions(&staged_bin)?;
 
     // Pre-install smoke check on staged binary.
     let pre = Command::new(&staged_bin).args(smoke_args).output().context("run staged binary smoke check")?;
@@ -861,7 +984,16 @@ pub fn apply_agy_memory_update(ctx: &Ctx, channel_override: Option<&str>, force:
         .assets
         .iter()
         .find(|a| a.name == asset_name)
-        .ok_or_else(|| anyhow!("release {} missing asset `{asset_name}`", rel.tag))?;
+        .ok_or_else(|| {
+            if cfg!(windows) {
+                anyhow!(
+                    "release {} does not provide a prebuilt Windows asset (`{asset_name}`) yet; build from source or wait for a Windows release",
+                    rel.tag
+                )
+            } else {
+                anyhow!("release {} missing asset `{asset_name}`", rel.tag)
+            }
+        })?;
     let sums_asset = rel
         .assets
         .iter()
@@ -953,7 +1085,8 @@ pub fn apply_engram_update(ctx: &Ctx, force: bool) -> Result<UpdateApplyResult> 
     }
 
     let (os, arch) = engram_asset_os_arch()?;
-    let suffix = format!("{os}_{arch}.tar.gz");
+    let ext = if os == "windows" { "zip" } else { "tar.gz" };
+    let suffix = format!("{os}_{arch}.{ext}");
     let tarball_asset = rel
         .assets
         .iter()
@@ -977,21 +1110,10 @@ pub fn apply_engram_update(ctx: &Ctx, force: bool) -> Result<UpdateApplyResult> 
     verify_file_sha256(&tarball_path, expected)?;
 
     let stage = ScratchDir::new("engram-stage")?;
-    let status = Command::new("tar")
-        .arg("-xzf")
-        .arg(&tarball_path)
-        .arg("-C")
-        .arg(stage.path())
-        .status()
-        .context("spawn tar")?;
-    if !status.success() {
-        bail!("failed extracting {}", tarball_path.display());
-    }
-    let staged_bin = find_extracted_file(stage.path(), "engram", "engram")
-        .ok_or_else(|| anyhow!("engram archive missing `engram` binary"))?;
-    let mut perms = fs::metadata(&staged_bin)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&staged_bin, perms)?;
+    extract_archive(&tarball_path, stage.path())?;
+    let staged_bin = find_extracted_file(stage.path(), ENGRAM_BIN_NAME, ENGRAM_BIN_NAME)
+        .ok_or_else(|| anyhow!("engram archive missing `{ENGRAM_BIN_NAME}` binary"))?;
+    set_executable_permissions(&staged_bin)?;
 
     let pre = Command::new(&staged_bin)
         .arg("version")
@@ -1004,7 +1126,7 @@ pub fn apply_engram_update(ctx: &Ctx, force: bool) -> Result<UpdateApplyResult> 
 
     let target_bin = ctx
         .engram_bin()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_ENGRAM_BIN));
+        .unwrap_or_else(default_engram_install_path);
     let backup_dir = ScratchDir::new("engram-backup")?;
     let backup = target_bin.is_file().then(|| {
         let b = backup_dir.path().join("engram.bak");
@@ -1101,6 +1223,7 @@ mod tests {
         assert!(err.to_string().contains("moved from"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn mock_tarball_install_and_rollback_on_smoke_failure() {
         let tmp = TempDir::new().unwrap();
@@ -1176,6 +1299,111 @@ mod tests {
         let rolled_ver = Command::new(&target_bin).arg("--version").output().unwrap();
         assert_eq!(String::from_utf8_lossy(&rolled_ver.stdout).trim(), "agy-memory 9.9.9");
         assert!(fs::read_to_string(plugin_dir.join("rules/AGENTS.md")).unwrap().contains("new rules"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mock_zip_install_and_rollback_on_smoke_failure() {
+        let tmp = TempDir::new().unwrap();
+        let comspec = env::var_os("COMSPEC").expect("COMSPEC must be set on Windows");
+        let src_root = tmp.path().join("src");
+        fs::create_dir_all(src_root.join("bin")).unwrap();
+        fs::create_dir_all(src_root.join("plugin/rules")).unwrap();
+        let new_bin = src_root.join("bin").join(AGY_MEMORY_BIN_NAME);
+        fs::copy(&comspec, &new_bin).unwrap();
+        fs::write(src_root.join("plugin/plugin.json"), r#"{"name":"agy-memory","version":"9.9.9"}"#).unwrap();
+        fs::write(src_root.join("plugin/rules/AGENTS.md"), "new rules\n").unwrap();
+
+        let archive = tmp.path().join("agy-memory-windows-x86_64.zip");
+        let src_esc = src_root.to_string_lossy().replace('\'', "''");
+        let zip_esc = archive.to_string_lossy().replace('\'', "''");
+        assert!(
+            Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!("Compress-Archive -Path '{src_esc}\\*' -DestinationPath '{zip_esc}' -Force"),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sha = hex::encode(Sha256::digest(fs::read(&archive).unwrap()));
+
+        let target_bin = tmp.path().join("installed").join(AGY_MEMORY_BIN_NAME);
+        fs::create_dir_all(target_bin.parent().unwrap()).unwrap();
+        fs::copy(&comspec, &target_bin).unwrap();
+
+        let plugin_dir = tmp.path().join("plugins/agy-memory");
+        fs::create_dir_all(plugin_dir.join("rules")).unwrap();
+        fs::write(plugin_dir.join("plugin.json"), r#"{"version":"0.1.0"}"#).unwrap();
+        fs::write(plugin_dir.join("rules/AGENTS.md"), "old rules\n").unwrap();
+        fs::write(plugin_dir.join("rules/AGENTS.local.md"), "keep local\n").unwrap();
+
+        // Successful install updates binary + plugin manifest and preserves AGENTS.local.md.
+        let out = install_agy_memory_from_tarball(
+            &archive,
+            &sha,
+            &target_bin,
+            Some(&plugin_dir),
+            &["/c", "echo", "agy-memory", "9.9.9"],
+        )
+        .unwrap();
+        assert_eq!(out, "agy-memory 9.9.9");
+        assert!(fs::read_to_string(plugin_dir.join("rules/AGENTS.md")).unwrap().contains("new rules"));
+        assert!(fs::read_to_string(plugin_dir.join("rules/AGENTS.local.md")).unwrap().contains("keep local"));
+
+        // Failing post-check triggers rollback to previous binary + plugin files.
+        fs::write(src_root.join("plugin/rules/AGENTS.md"), "broken rules\n").unwrap();
+        let bad_zip = tmp.path().join("bad.zip");
+        let bad_esc = bad_zip.to_string_lossy().replace('\'', "''");
+        assert!(
+            Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!("Compress-Archive -Path '{src_esc}\\*' -DestinationPath '{bad_esc}' -Force"),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bad_sha = hex::encode(Sha256::digest(fs::read(&bad_zip).unwrap()));
+        let smoke_cmd = tmp.path().join("smoke.cmd");
+        fs::write(
+            &smoke_cmd,
+            "@echo off\r\nif exist \"%~dp0checked-once\" exit /b 1\r\necho ok>\"%~dp0checked-once\"\r\necho ok\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        let smoke_cmd_str = smoke_cmd.display().to_string();
+        assert!(
+            install_agy_memory_from_tarball(
+                &bad_zip,
+                &bad_sha,
+                &target_bin,
+                Some(&plugin_dir),
+                &["/c", &smoke_cmd_str],
+            )
+            .is_err()
+        );
+        assert!(target_bin.is_file());
+        assert!(fs::read_to_string(plugin_dir.join("rules/AGENTS.md")).unwrap().contains("new rules"));
+    }
+
+    #[test]
+    fn platform_asset_names_are_valid() {
+        let asset = platform_asset_name().unwrap();
+        assert!(asset.starts_with("agy-memory-"), "{asset}");
+        let (os, arch) = engram_asset_os_arch().unwrap();
+        assert!(!os.is_empty() && !arch.is_empty());
+        if cfg!(windows) {
+            assert!(asset.ends_with(".zip"), "{asset}");
+            assert_eq!(os, "windows");
+        } else {
+            assert!(asset.ends_with(".tar.gz"), "{asset}");
+        }
     }
 
     #[test]

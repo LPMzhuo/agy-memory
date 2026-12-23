@@ -131,10 +131,12 @@ pub fn ensure_git_repo(root: &Path) -> Result<(), CoreError> {
         run_git(root, &["init", "-b", "main"])?;
     }
 
-    // Configure local identity & UTF-8 path rendering so commits never depend on global git config.
+    // Configure local identity, UTF-8 path rendering, and LF line endings so commits never
+    // depend on global git config (e.g. `core.autocrlf=true` on Windows).
     run_git(root, &["config", "user.name", "agy-memory"])?;
     run_git(root, &["config", "user.email", "agy-memory@local"])?;
     run_git(root, &["config", "core.quotepath", "false"])?;
+    run_git(root, &["config", "core.autocrlf", "false"])?;
 
     if current_head_sha(root)?.is_none() {
         // Commit only `.gitignore` (or an empty commit) so existing memory files show as Added
@@ -183,7 +185,7 @@ pub fn compute_workspace_diff(root: &Path) -> Result<WorkspaceDiff, CoreError> {
         }
         let code = &line[..2];
         let raw_path = &line[3..];
-        let path = unquote_git_path(raw_path);
+        let path = unquote_git_path(raw_path).replace('\\', "/");
         if path == WORKSPACE_DIFF_FILENAME {
             continue;
         }
@@ -390,6 +392,7 @@ pub fn reset_git_repository(root: &Path, message: &str) -> Result<Option<String>
     run_git(root, &["config", "user.name", "agy-memory"])?;
     run_git(root, &["config", "user.email", "agy-memory@local"])?;
     run_git(root, &["config", "core.quotepath", "false"])?;
+    run_git(root, &["config", "core.autocrlf", "false"])?;
     run_git(root, &["add", "-A"])?;
 
     let staged_clean = Command::new("git")
@@ -439,10 +442,11 @@ pub fn restore_git_baseline(root: &Path) -> Result<(), CoreError> {
 
 /// Checks whether a workspace-relative path is allowed to be modified by Phase 2.
 fn is_whitelisted_handbook_path(rel_path: &str) -> Option<Option<String>> {
-    if rel_path == ".gitignore" {
+    let normalized = rel_path.replace('\\', "/");
+    if normalized == ".gitignore" {
         return Some(None);
     }
-    let parts: Vec<&str> = rel_path.split('/').collect();
+    let parts: Vec<&str> = normalized.split('/').collect();
     match parts.as_slice() {
         ["global", name] if matches!(*name, "memory_summary.md" | "MEMORY.md" | "raw_memories.md") => {
             Some(Some("global".to_string()))
@@ -617,7 +621,7 @@ pub fn remove_memory_symlinks(root: &Path) -> Result<usize, CoreError> {
             let path = entry.path();
             let file_type = entry.file_type().map_err(|e| CoreError::io(&path, e))?;
             if file_type.is_symlink() {
-                fs::remove_file(&path).map_err(|e| CoreError::io(&path, e))?;
+                remove_symlink_entry(&path, &file_type)?;
                 removed += 1;
             } else if file_type.is_dir() {
                 dirs.push(path);
@@ -626,6 +630,18 @@ pub fn remove_memory_symlinks(root: &Path) -> Result<usize, CoreError> {
     }
 
     Ok(removed)
+}
+
+fn remove_symlink_entry(path: &Path, file_type: &fs::FileType) -> Result<(), CoreError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if file_type.is_symlink_dir() {
+            return fs::remove_dir(path).map_err(|e| CoreError::io(path, e));
+        }
+    }
+    let _ = file_type;
+    fs::remove_file(path).map_err(|e| CoreError::io(path, e))
 }
 
 fn is_own_valid_git_repo(root: &Path) -> bool {

@@ -77,14 +77,19 @@ impl MemoryWorkspaceLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     #[test]
     fn lock_path_sits_outside_memory_root() {
-        let p = Path::new("/home/alice/.agy-memory");
+        let base = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\alice")
+        } else {
+            PathBuf::from("/home/alice")
+        };
         assert_eq!(
-            MemoryWorkspaceLock::lock_path(p),
-            Path::new("/home/alice/.agy-memory.lock")
+            MemoryWorkspaceLock::lock_path(&base.join(".agy-memory")),
+            base.join(".agy-memory.lock")
         );
     }
 

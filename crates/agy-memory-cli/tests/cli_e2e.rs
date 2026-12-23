@@ -12,7 +12,48 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agy-memory");
-const REAL_ENGRAM: &str = "/usr/local/bin/engram";
+
+fn find_real_engram() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "engram.exe" } else { "engram" };
+    // Check sibling of the compiled test target binary (`../../bin/engram[.exe]` relative to crate).
+    let repo_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("bin")
+        .join(exe_name);
+    if repo_bin.is_file() {
+        return Some(repo_bin);
+    }
+    if let Some(sibling) = Path::new(BIN).parent().map(|p| p.join(exe_name))
+        && sibling.is_file()
+    {
+        return Some(sibling);
+    }
+    #[cfg(unix)]
+    {
+        let p = Path::new("/usr/local/bin/engram");
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn path_to_file_uri(ws: &str) -> String {
+    let norm = ws.replace('\\', "/");
+    if norm.starts_with('/') {
+        format!("file://{norm}")
+    } else {
+        format!("file:///{norm}")
+    }
+}
 
 const SECRET_OPENAI: &str = concat!("sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd");
 const SECRET_GOOGLE: &str = "AIzaSyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvW";
@@ -39,7 +80,7 @@ impl Env {
             let ok = Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap();
             assert!(ok.success());
         }
-        let engram_bin = Path::new(REAL_ENGRAM).is_file().then(|| PathBuf::from(REAL_ENGRAM));
+        let engram_bin = find_real_engram();
         Env { _tmp: tmp, home, engram_dir, repo, engram_bin }
     }
 
@@ -49,11 +90,31 @@ impl Env {
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
             .env("ENGRAM_DATA_DIR", &self.engram_dir)
             .env("ENGRAM_NO_UPDATE_CHECK", "1")
             .env("AGY_MEMORY_AUTO_UPDATE", "0")
             .env("AGY_MEMORY_ENGRAM_BIN", self.engram_bin.clone().unwrap_or_else(|| self.home.join("no-engram")))
             .current_dir(&self.home);
+        #[cfg(windows)]
+        {
+            for key in [
+                "SystemRoot",
+                "SYSTEMDRIVE",
+                "WINDIR",
+                "COMSPEC",
+                "PATHEXT",
+                "OS",
+                "NUMBER_OF_PROCESSORS",
+                "PROCESSOR_ARCHITECTURE",
+                "TEMP",
+                "TMP",
+            ] {
+                if let Some(val) = std::env::var_os(key) {
+                    c.env(key, val);
+                }
+            }
+        }
         c
     }
 
@@ -131,7 +192,7 @@ impl Env {
         )
         .unwrap();
         for (id, ws, parent) in rows {
-            let uris = if ws.is_empty() { String::new() } else { json!([format!("file://{ws}")]).to_string() };
+            let uris = if ws.is_empty() { String::new() } else { json!([path_to_file_uri(ws)]).to_string() };
             conn.execute(
                 "INSERT OR REPLACE INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![id, format!("Title {id}"), uris, parent],
@@ -421,6 +482,7 @@ fn full_consolidation_pipeline() {
             .env("ENGRAM_DATA_DIR", &env.engram_dir)
             .env("ENGRAM_NO_UPDATE_CHECK", "1")
             .env("HOME", &env.home)
+            .env("USERPROFILE", &env.home)
             .current_dir(&env.repo)
             .output()
             .unwrap();
@@ -888,6 +950,7 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
             .env("ENGRAM_DATA_DIR", &env.engram_dir)
             .env("ENGRAM_NO_UPDATE_CHECK", "1")
             .env("HOME", &env.home)
+            .env("USERPROFILE", &env.home)
             .current_dir(&env.repo)
             .output()
             .unwrap();
@@ -911,6 +974,7 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
             .env("ENGRAM_DATA_DIR", &env.engram_dir)
             .env("ENGRAM_NO_UPDATE_CHECK", "1")
             .env("HOME", &env.home)
+            .env("USERPROFILE", &env.home)
             .current_dir(&env.repo)
             .output()
             .unwrap();
@@ -922,6 +986,7 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
             .env("ENGRAM_DATA_DIR", &env.engram_dir)
             .env("ENGRAM_NO_UPDATE_CHECK", "1")
             .env("HOME", &env.home)
+            .env("USERPROFILE", &env.home)
             .current_dir(&env.repo)
             .output()
             .unwrap();

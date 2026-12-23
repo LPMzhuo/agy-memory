@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 /// Env var overriding the memory workspace root (default `$HOME/.agy-memory`).
 pub const ENV_MEMORY_HOME: &str = "AGY_MEMORY_HOME";
-/// Env var overriding the Antigravity brain directories (`:`-separated).
+/// Env var overriding the Antigravity brain directories (`:`-separated on Unix, `;`-separated on Windows).
 pub const ENV_BRAIN_DIRS: &str = "AGY_MEMORY_BRAIN_DIRS";
 /// Env var overriding the `engram` binary location.
 pub const ENV_ENGRAM_BIN: &str = "AGY_MEMORY_ENGRAM_BIN";
@@ -95,7 +95,58 @@ pub const DEFAULT_PHASE1_GATEWAY_MAX_BYTES: usize = 100_000;
 pub const IN_FLIGHT_RUN_WINDOW_MINUTES: i64 = 30;
 
 /// Default location of the Engram binary installed by the plugin.
+#[cfg(unix)]
 pub const DEFAULT_ENGRAM_BIN: &str = "/usr/local/bin/engram";
+/// Default executable name for Engram on Windows (resolved next to `agy-memory.exe` first).
+#[cfg(windows)]
+pub const DEFAULT_ENGRAM_BIN: &str = "engram.exe";
+
+/// Resolve the default Engram binary path: `/usr/local/bin/engram` on Unix, or
+/// sibling `engram.exe` next to the current executable on Windows.
+pub fn default_engram_bin() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            return dir.join("engram.exe");
+        }
+    }
+    PathBuf::from(DEFAULT_ENGRAM_BIN)
+}
+
+/// Resolve the current user's home directory from `HOME`, falling back on Windows
+/// to `USERPROFILE` and then `HOMEDRIVE` + `HOMEPATH`.
+pub fn resolve_home_dir() -> Result<PathBuf> {
+    resolve_home_dir_with_env(|key| env::var_os(key))
+}
+
+fn resolve_home_dir_with_env<F>(mut env_get: F) -> Result<PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let non_empty = |key: &str, f: &mut F| {
+        f(key).filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+    };
+    if let Some(home) = non_empty("HOME", &mut env_get) {
+        return Ok(PathBuf::from(home));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = non_empty("USERPROFILE", &mut env_get) {
+            return Ok(PathBuf::from(profile));
+        }
+        if let (Some(drive), Some(path)) = (
+            non_empty("HOMEDRIVE", &mut env_get),
+            non_empty("HOMEPATH", &mut env_get),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            return Ok(PathBuf::from(combined));
+        }
+    }
+    bail!("cannot determine home directory: HOME (or USERPROFILE / HOMEDRIVE+HOMEPATH on Windows) is not set")
+}
 
 /// Built-in model presets offered by the configuration UI (free-form custom strings also allowed).
 pub const MODEL_PRESETS: &[&str] = &[
@@ -814,21 +865,26 @@ pub struct Ctx {
 impl Ctx {
     /// Build the context from the process environment and `~/.agy-memory/config.json`.
     pub fn from_env() -> Ctx {
-        let home = env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/root"));
+        let home = resolve_home_dir().unwrap_or_else(|_| {
+            if cfg!(windows) {
+                PathBuf::from(".")
+            } else {
+                PathBuf::from("/root")
+            }
+        });
         let mut ctx = Ctx::for_home(&home);
         // Enable auto-update by default in real runtime; `for_home` defaults to off so unit tests stay offline.
         ctx.auto_update.auto_enabled = DEFAULT_AUTO_UPDATE_ENABLED;
         if let Some(root) = non_empty_env(ENV_MEMORY_HOME) {
             ctx.memory_root = expand_tilde(&root, &home);
         }
-        if let Some(dirs) = non_empty_env(ENV_BRAIN_DIRS) {
-            ctx.brain_dirs = dirs
-                .split(':')
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| expand_tilde(s.trim(), &home))
+        if let Some(dirs) = env::var_os(ENV_BRAIN_DIRS).filter(|v| !v.is_empty()) {
+            ctx.brain_dirs = env::split_paths(&dirs)
+                .filter_map(|p| {
+                    let raw = p.to_string_lossy();
+                    let trimmed = raw.trim();
+                    (!trimmed.is_empty()).then(|| expand_tilde(trimmed, &home))
+                })
                 .collect();
         }
         if let Some(dir) = non_empty_env(ENV_ENGRAM_DATA_DIR) {
@@ -943,19 +999,53 @@ impl Ctx {
     }
 
     /// Resolve the `engram` binary: explicit override, the default install
-    /// location, then `$PATH`.
+    /// location (sibling `engram.exe` on Windows), then `$PATH`.
     pub fn engram_bin(&self) -> Option<PathBuf> {
         if let Some(bin) = &self.engram_bin_override {
-            return is_executable(bin).then(|| bin.clone());
+            if is_executable(bin) {
+                return Some(bin.clone());
+            }
+            #[cfg(windows)]
+            if bin.extension().is_none() {
+                let with_exe = bin.with_extension("exe");
+                if is_executable(&with_exe) {
+                    return Some(with_exe);
+                }
+            }
+            return None;
         }
-        let default = PathBuf::from(DEFAULT_ENGRAM_BIN);
-        if is_executable(&default) {
-            return Some(default);
+        #[cfg(unix)]
+        {
+            let default = PathBuf::from(DEFAULT_ENGRAM_BIN);
+            if is_executable(&default) {
+                return Some(default);
+            }
+            let path = env::var_os("PATH")?;
+            env::split_paths(&path)
+                .map(|dir| dir.join("engram"))
+                .find(|candidate| is_executable(candidate))
         }
-        let path = env::var_os("PATH")?;
-        env::split_paths(&path)
-            .map(|dir| dir.join("engram"))
-            .find(|candidate| is_executable(candidate))
+        #[cfg(windows)]
+        {
+            if let Ok(exe) = env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let sibling = dir.join("engram.exe");
+                if is_executable(&sibling) {
+                    return Some(sibling);
+                }
+            }
+            let path = env::var_os("PATH")?;
+            for dir in env::split_paths(&path) {
+                for name in ["engram.exe", "engram.cmd", "engram"] {
+                    let candidate = dir.join(name);
+                    if is_executable(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+            None
+        }
     }
 
     /// Expand `~` / `$HOME` prefixes against this context's home.
@@ -970,22 +1060,47 @@ fn non_empty_env(key: &str) -> Option<String> {
 
 pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     let raw = raw.trim();
-    if raw == "~" || raw == "$HOME" || raw == "${HOME}" {
+    if raw == "~" || raw == "$HOME" || raw == "${HOME}" || raw.eq_ignore_ascii_case("%USERPROFILE%") {
         return home.to_path_buf();
     }
-    for prefix in ["~/", "$HOME/", "${HOME}/"] {
+    let join_rest = |rest: &str| {
+        let mut out = home.to_path_buf();
+        for seg in rest.split(['/', '\\']) {
+            if !seg.is_empty() && seg != "." {
+                out.push(seg);
+            }
+        }
+        out
+    };
+    for prefix in ["~/", "~\\", "$HOME/", "$HOME\\", "${HOME}/", "${HOME}\\"] {
         if let Some(rest) = raw.strip_prefix(prefix) {
-            return home.join(rest);
+            return join_rest(rest);
+        }
+    }
+    let up = "%USERPROFILE%";
+    if raw.len() > up.len()
+        && raw.is_char_boundary(up.len())
+        && raw[..up.len()].eq_ignore_ascii_case(up)
+    {
+        let tail = &raw[up.len()..];
+        if let Some(rest) = tail.strip_prefix('/').or_else(|| tail.strip_prefix('\\')) {
+            return join_rest(rest);
         }
     }
     PathBuf::from(raw)
 }
 
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -996,22 +1111,73 @@ mod tests {
 
     #[test]
     fn for_home_layout() {
-        let ctx = Ctx::for_home(Path::new("/tmp/h"));
-        assert_eq!(ctx.memory_root, PathBuf::from("/tmp/h/.agy-memory"));
-        assert_eq!(ctx.config_path(), PathBuf::from("/tmp/h/.agy-memory/config.json"));
-        assert_eq!(ctx.state_db_path(), PathBuf::from("/tmp/h/.agy-memory/state.db"));
-        assert_eq!(ctx.engram_db_path(), PathBuf::from("/tmp/h/.engram/engram.db"));
+        let home = if cfg!(windows) {
+            Path::new(r"C:\tmp\h")
+        } else {
+            Path::new("/tmp/h")
+        };
+        let ctx = Ctx::for_home(home);
+        assert_eq!(ctx.memory_root, home.join(".agy-memory"));
+        assert_eq!(ctx.config_path(), home.join(".agy-memory").join("config.json"));
+        assert_eq!(ctx.state_db_path(), home.join(".agy-memory").join("state.db"));
+        assert_eq!(ctx.engram_db_path(), home.join(".engram").join("engram.db"));
         assert_eq!(ctx.brain_dirs.len(), 2);
-        assert!(ctx.brain_dirs[1].ends_with(".gemini/antigravity-cli/brain"));
+        assert!(ctx.brain_dirs[1].ends_with(Path::new(".gemini").join("antigravity-cli").join("brain")));
     }
 
     #[test]
     fn tilde_expansion() {
-        let home = Path::new("/home/u");
-        assert_eq!(expand_tilde("~/.agy-memory/x", home), PathBuf::from("/home/u/.agy-memory/x"));
-        assert_eq!(expand_tilde("$HOME/a", home), PathBuf::from("/home/u/a"));
-        assert_eq!(expand_tilde("~", home), PathBuf::from("/home/u"));
-        assert_eq!(expand_tilde("/abs", home), PathBuf::from("/abs"));
+        let home = if cfg!(windows) {
+            Path::new(r"C:\Users\alice")
+        } else {
+            Path::new("/home/u")
+        };
+        let abs = if cfg!(windows) {
+            Path::new(r"D:\abs")
+        } else {
+            Path::new("/abs")
+        };
+        assert_eq!(expand_tilde("~/.agy-memory/x", home), home.join(".agy-memory").join("x"));
+        assert_eq!(expand_tilde(r"~\.agy-memory\x", home), home.join(".agy-memory").join("x"));
+        assert_eq!(expand_tilde("$HOME/a", home), home.join("a"));
+        assert_eq!(expand_tilde(r"$HOME\a\b", home), home.join("a").join("b"));
+        assert_eq!(expand_tilde("${HOME}/a", home), home.join("a"));
+        assert_eq!(expand_tilde(r"${HOME}\a", home), home.join("a"));
+        assert_eq!(expand_tilde("%USERPROFILE%", home), home);
+        assert_eq!(expand_tilde(r"%USERPROFILE%\.engram", home), home.join(".engram"));
+        assert_eq!(expand_tilde("%userprofile%/data/engram", home), home.join("data").join("engram"));
+        assert_eq!(expand_tilde("~", home), home);
+        assert_eq!(expand_tilde(&abs.to_string_lossy(), home), abs);
+    }
+
+    #[test]
+    fn resolve_home_dir_env_fallbacks() {
+        use std::ffi::OsString;
+        let envs = HashMap::from([("HOME", OsString::from("/custom/home"))]);
+        assert_eq!(
+            resolve_home_dir_with_env(|k| envs.get(k).cloned()).unwrap(),
+            PathBuf::from("/custom/home")
+        );
+
+        let empty: HashMap<&str, OsString> = HashMap::new();
+        assert!(resolve_home_dir_with_env(|k| empty.get(k).cloned()).is_err());
+
+        #[cfg(windows)]
+        {
+            let up = HashMap::from([("USERPROFILE", OsString::from(r"C:\Users\alice"))]);
+            assert_eq!(
+                resolve_home_dir_with_env(|k| up.get(k).cloned()).unwrap(),
+                PathBuf::from(r"C:\Users\alice")
+            );
+            let hd = HashMap::from([
+                ("HOMEDRIVE", OsString::from("C:")),
+                ("HOMEPATH", OsString::from(r"\Users\bob")),
+            ]);
+            assert_eq!(
+                resolve_home_dir_with_env(|k| hd.get(k).cloned()).unwrap(),
+                PathBuf::from(r"C:\Users\bob")
+            );
+        }
     }
 
     #[test]

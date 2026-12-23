@@ -292,11 +292,34 @@ pub fn parse_remote_url(config: &str) -> Option<String> {
     first
 }
 
+/// Strip Windows extended-length verbatim prefixes (`\\?\C:\...`, `\\?\UNC\...`)
+/// produced by `fs::canonicalize` so hashed repo IDs and displayed paths stay clean.
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// `fs::canonicalize`, or a purely lexical absolute normalization when the
 /// path does not exist.
 pub fn canonical_or_lexical(path: &Path) -> PathBuf {
     if let Ok(p) = fs::canonicalize(path) {
-        return p;
+        return strip_verbatim_prefix(p);
     }
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -313,7 +336,7 @@ pub fn canonical_or_lexical(path: &Path) -> PathBuf {
             other => out.push(other.as_os_str()),
         }
     }
-    if out.as_os_str().is_empty() { PathBuf::from("/") } else { out }
+    if out.as_os_str().is_empty() { PathBuf::from("/") } else { strip_verbatim_prefix(out) }
 }
 
 #[cfg(test)]
@@ -415,7 +438,7 @@ pub(crate) mod tests {
         let dir = tmp.path().join("Plain Dir");
         fs::create_dir_all(dir.join("sub")).unwrap();
         let info = resolve_repo(&dir.join("sub"));
-        let canon = fs::canonicalize(dir.join("sub")).unwrap();
+        let canon = strip_verbatim_prefix(fs::canonicalize(dir.join("sub")).unwrap());
         assert_eq!(info.git_root, None);
         assert_eq!(info.hash8, hash8(&canon.to_string_lossy()));
         assert_eq!(info.slug, "sub");
@@ -424,7 +447,7 @@ pub(crate) mod tests {
         // Inside a git repo without remotes: hash the repo root.
         fake_git(&dir, None);
         let info = resolve_repo(&dir.join("sub"));
-        let root = fs::canonicalize(&dir).unwrap();
+        let root = strip_verbatim_prefix(fs::canonicalize(&dir).unwrap());
         assert_eq!(info.hash8, hash8(&root.to_string_lossy()));
         assert_eq!(info.slug, "plain-dir");
         assert_eq!(info.engram_project, "plain dir");
@@ -442,9 +465,31 @@ pub(crate) mod tests {
 
     #[test]
     fn missing_dir_still_resolves() {
-        let info = resolve_repo(Path::new("/definitely/not/here/../there"));
+        let (input, expected) = if cfg!(windows) {
+            (r"C:\definitely\not\here\..\there", r"C:\definitely\not\there")
+        } else {
+            ("/definitely/not/here/../there", "/definitely/not/there")
+        };
+        let info = resolve_repo(Path::new(input));
         assert_eq!(info.slug, "there");
-        assert_eq!(info.hash8, hash8("/definitely/not/there"));
+        assert_eq!(info.hash8, hash8(expected));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\work\repo")),
+            PathBuf::from(r"C:\work\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"C:\work\repo")),
+            PathBuf::from(r"C:\work\repo")
+        );
     }
 
     #[test]

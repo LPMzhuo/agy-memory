@@ -180,7 +180,10 @@ fn scope_of(id: &str) -> MemoryScope {
 }
 
 fn rel(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_string()
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {

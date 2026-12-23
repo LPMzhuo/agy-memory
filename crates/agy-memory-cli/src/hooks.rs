@@ -435,26 +435,97 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Normalize slashes and strip Windows verbatim `\\?\` prefix for consistent comparison.
+fn normalize_path_str(raw: &str) -> String {
+    let s = raw.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        s
+    }
+}
+
+/// Expand `~`, `$HOME`, `${HOME}`, and `%USERPROFILE%` prefixes with either `/` or `\`.
+fn expand_home_prefix(ctx: &Ctx, raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let norm = normalize_path_str(trimmed);
+    let home_norm = normalize_path_str(&ctx.home.to_string_lossy());
+    let home_base = home_norm.trim_end_matches('/');
+    for alias in ["~", "$HOME", "${HOME}", "%USERPROFILE%"] {
+        if norm == alias {
+            return PathBuf::from(home_base);
+        }
+        if let Some(rest) = norm.strip_prefix(&format!("{alias}/")) {
+            return PathBuf::from(format!("{home_base}/{rest}"));
+        }
+        if alias.eq_ignore_ascii_case("%USERPROFILE%")
+            && norm.len() > alias.len()
+            && norm.get(..alias.len()).is_some_and(|p| p.eq_ignore_ascii_case(alias))
+            && norm.as_bytes().get(alias.len()) == Some(&b'/')
+        {
+            let rest = &norm[alias.len() + 1..];
+            return PathBuf::from(format!("{home_base}/{rest}"));
+        }
+    }
+    PathBuf::from(norm)
+}
+
+/// Strip a directory prefix using normalized forward slashes (case-insensitive on Windows).
+fn strip_normalized_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let root_trim = root.trim_end_matches('/');
+    if root_trim.is_empty() {
+        return None;
+    }
+    if cfg!(windows) {
+        if path.len() >= root_trim.len()
+            && path.is_char_boundary(root_trim.len())
+            && path[..root_trim.len()].eq_ignore_ascii_case(root_trim)
+        {
+            let rest = &path[root_trim.len()..];
+            if rest.is_empty() {
+                return Some("");
+            }
+            return rest.strip_prefix('/');
+        }
+        None
+    } else {
+        if path == root_trim {
+            return Some("");
+        }
+        path.strip_prefix(&format!("{root_trim}/"))
+    }
+}
+
 /// `file:<rel>` usage event for a path inside the memory root.
 fn file_event(ctx: &Ctx, raw: &str) -> Option<UsageEvent> {
     let raw = raw.trim().trim_matches(['"', '\'']);
-    let raw = raw.strip_prefix("file://").unwrap_or(raw);
+    let raw = if raw.starts_with("file://") {
+        uri_to_path(raw)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| raw.strip_prefix("file://").unwrap_or(raw).to_string())
+    } else {
+        raw.to_string()
+    };
     if raw.is_empty() || raw.contains('*') {
         return None;
     }
-    let path = lexical(&ctx.expand(raw));
-    let root = lexical(&ctx.memory_root);
-    let rel = path.strip_prefix(&root).ok()?;
-    let rel_str = rel.to_string_lossy().trim_matches('/').to_string();
+    let path_str = normalize_path_str(&lexical(&expand_home_prefix(ctx, &raw)).to_string_lossy());
+    let root_str = normalize_path_str(&lexical(&ctx.memory_root).to_string_lossy());
+    let rel_str = strip_normalized_prefix(&path_str, &root_str)?
+        .trim_matches('/')
+        .to_string();
     if rel_str.is_empty() {
         return None;
     }
-    let first = rel.components().next()?.as_os_str().to_string_lossy().to_string();
+    let mut segments = rel_str.split('/');
+    let first = segments.next()?;
     if first.starts_with('.') || first.starts_with("state.db") {
         return None;
     }
-    let repo_id = match first.as_str() {
-        "projects" => rel.components().nth(1).map(|c| c.as_os_str().to_string_lossy().to_string()),
+    let repo_id = match first {
+        "projects" => segments.next().map(str::to_string),
         "global" => Some("global".to_string()),
         _ => None,
     };
@@ -463,18 +534,41 @@ fn file_event(ctx: &Ctx, raw: &str) -> Option<UsageEvent> {
 
 /// Memory-root paths referenced by a shell command line.
 fn command_paths(ctx: &Ctx, command: &str) -> Vec<String> {
-    let root = ctx.memory_root.to_string_lossy().to_string();
-    let root_name = ctx.memory_root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut prefixes = vec![root.clone()];
-    if ctx.memory_root.parent() == Some(ctx.home.as_path()) {
-        for home_alias in ["~", "$HOME", "${HOME}"] {
+    let root = normalize_path_str(&ctx.memory_root.to_string_lossy());
+    let root_trim = root.trim_end_matches('/');
+    let root_name = root_trim.rsplit('/').next().unwrap_or("");
+    let home_norm = normalize_path_str(&ctx.home.to_string_lossy());
+    let home_trim = home_norm.trim_end_matches('/');
+    let parent_matches_home = root_trim
+        .rsplit_once('/')
+        .is_some_and(|(parent, _)| {
+            if cfg!(windows) {
+                parent.eq_ignore_ascii_case(home_trim)
+            } else {
+                parent == home_trim
+            }
+        });
+    let mut prefixes = vec![root_trim.to_string()];
+    if parent_matches_home && !root_name.is_empty() {
+        for home_alias in ["~", "$HOME", "${HOME}", "%USERPROFILE%"] {
             prefixes.push(format!("{home_alias}/{root_name}"));
         }
     }
     let mut out = Vec::new();
     for token in command.split(|c: char| c.is_whitespace() || "\"'`;|&()<>=,".contains(c)) {
-        if prefixes.iter().any(|p| token == p || token.starts_with(&format!("{p}/"))) {
-            out.push(token.to_string());
+        let norm_tok = normalize_path_str(token);
+        if prefixes.iter().any(|p| {
+            if cfg!(windows) {
+                norm_tok.eq_ignore_ascii_case(p)
+                    || (norm_tok.len() > p.len()
+                        && norm_tok.is_char_boundary(p.len())
+                        && norm_tok[..p.len()].eq_ignore_ascii_case(p)
+                        && norm_tok.as_bytes().get(p.len()) == Some(&b'/'))
+            } else {
+                norm_tok == *p || norm_tok.starts_with(&format!("{p}/"))
+            }
+        }) {
+            out.push(norm_tok);
         }
     }
     out
@@ -614,7 +708,9 @@ mod tests {
         let payloads = [
             json!({"toolCall": {"name": "read_file", "args": {"Path": format!("{home}/.agy-memory/projects/p__12345678/MEMORY.md")}}}),
             json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/projects/p__12345678/MEMORY.md"}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "%USERPROFILE%\\.agy-memory\\projects\\p__12345678\\MEMORY.md"}}}),
             json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "cat ~/.agy-memory/global/MEMORY.md && head -5 \"$HOME/.agy-memory/projects/p__12345678/rollout_summaries/a.md\""}}}),
+            json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "type ~\\.agy-memory\\global\\MEMORY.md"}}}),
             json!({"toolCall": {"name": "mcp_engram_mem_get_observation", "args": {"id": 42}}}),
             json!({"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "engram", "ToolName": "mem_search", "Arguments": {"query": "q", "project": "p__12345678"}}}}),
         ];
@@ -624,9 +720,10 @@ mod tests {
         let db = StateDb::open(&c.state_db_path()).unwrap();
         let usage = db.all_usage().unwrap();
         let mem = &usage["file:projects/p__12345678/MEMORY.md"];
-        assert_eq!(mem.usage_count, 2);
+        assert_eq!(mem.usage_count, 3);
         assert_eq!(mem.repo_id.as_deref(), Some("p__12345678"));
         assert_eq!(usage["file:global/MEMORY.md"].repo_id.as_deref(), Some("global"));
+        assert_eq!(usage["file:global/MEMORY.md"].usage_count, 2);
         assert_eq!(usage["file:projects/p__12345678/rollout_summaries/a.md"].usage_count, 1);
         assert_eq!(usage["engram:42"].kind.as_deref(), Some("engram"));
         assert_eq!(usage["engram:mem_search:p__12345678"].usage_count, 1);
@@ -722,7 +819,7 @@ mod tests {
         assert!(msg.contains("<auto-consolidate-due>"), "{msg}");
         assert!(msg.contains("backlog >= 5"), "{msg}");
         assert!(msg.contains("5 unconsolidated"), "{msg}");
-        assert!(msg.contains("/nonexistent/ws"), "{msg}");
+        assert!(msg.replace('\\', "/").contains("/nonexistent/ws"), "{msg}");
         assert!(msg.contains("conv-0"), "{msg}");
         assert!(msg.contains("Memory Consolidator"), "{msg}");
         assert!(msg.contains("Gemini Helium (Low)"), "{msg}");
