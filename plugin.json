@@ -1,0 +1,20 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-memory",
+  "displayName": "agy-memory",
+  "version": "0.1.0",
+  "description": "Zero-daemon dual-layer local persistent memory for Antigravity, fusing Engram SQLite FTS5 real-time recall with Codex-style consolidated handbooks.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "memory",
+    "engram",
+    "codex",
+    "persistence",
+    "knowledge"
+  ],
+  "suggestedPrompts": [
+    "Run /consolidate-memory to distill recent sessions into ~/.agy-memory/ handbooks",
+    "Search Engram persistent memory for prior architecture decisions and bugfixes in this repo",
+    "Check agy-memory status for this workspace including Repo ID, backlog, and summary budgets"
+  ]
+}

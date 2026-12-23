@@ -1,0 +1,36 @@
+{
+  "agy-memory": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/usr/local/bin/agy-memory hook session-start",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_.*|engram.*|mem_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/agy-memory hook pre-tool-use",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file|run_command|call_mcp_tool|mcp_.*|engram.*|mem_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/agy-memory hook post-tool-use",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

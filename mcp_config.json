@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "engram": {
+      "command": "/usr/local/bin/engram",
+      "args": [
+        "mcp",
+        "--tools=agent,mem_timeline,mem_stats"
+      ],
+      "env": {
+        "ENGRAM_NO_UPDATE_CHECK": "1"
+      }
+    }
+  }
+}

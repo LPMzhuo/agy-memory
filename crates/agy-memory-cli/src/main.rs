@@ -1,0 +1,170 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use agy_memory_cli::config::Ctx;
+use agy_memory_cli::consolidate::{self, PrepareOpts};
+use agy_memory_cli::hooks::{HookKind, run_hook_stdio};
+use agy_memory_cli::repo_id::resolve_repo;
+use agy_memory_cli::status;
+use clap::{Parser, Subcommand};
+use serde_json::json;
+
+#[derive(Parser)]
+#[command(name = "agy-memory", version, about = "Antigravity dual-layer memory runtime (Engram + Codex-style consolidation)")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Lifecycle hook handlers (JSON on stdin, JSON on stdout; never fail).
+    Hook {
+        /// session-start | pre-tool-use | post-tool-use
+        event: String,
+    },
+    /// Two-phase consolidation pipeline driven by /consolidate-memory.
+    Consolidate {
+        #[command(subcommand)]
+        step: ConsolidateStep,
+    },
+    /// Show Repo ID, Engram availability, summary budgets, backlog and last run.
+    Status {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the canonical Repo ID for a directory.
+    RepoId {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConsolidateStep {
+    /// Select eligible sessions + new Engram observations and stage Phase 1 inputs.
+    Prepare {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Conversation running the consolidation (always skipped).
+        #[arg(long)]
+        current_conversation: Option<String>,
+        /// Also consider subagent conversations (skipped by default).
+        #[arg(long)]
+        include_subagents: bool,
+        /// Consider sessions from every repository, not only the current one.
+        #[arg(long)]
+        all_repos: bool,
+    },
+    /// Ingest Phase 1 JSON results, rebuild raw memories and write the Phase 2 diff.
+    #[command(name = "apply-phase1")]
+    ApplyPhase1 {
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Redact + cap handbooks, sync Engram, commit the baseline and advance watermarks.
+    Finalize {
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        no_engram_sync: bool,
+    },
+}
+
+fn hook_kind(event: &str) -> Option<HookKind> {
+    match event.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "session-start" | "sessionstart" => Some(HookKind::SessionStart),
+        "pre-tool-use" | "pretooluse" => Some(HookKind::PreToolUse),
+        "post-tool-use" | "posttooluse" => Some(HookKind::PostToolUse),
+        _ => None,
+    }
+}
+
+fn cwd_or_current(cwd: Option<PathBuf>) -> PathBuf {
+    cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")))
+}
+
+fn main() -> ExitCode {
+    // Hooks bypass clap entirely so that no argument problem can ever produce
+    // non-JSON output or a non-zero exit on the hook protocol channel.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("hook") {
+        match args.get(2).and_then(|e| hook_kind(e)) {
+            Some(kind) => run_hook_stdio(kind),
+            None => {
+                eprintln!("agy-memory hook: unknown event {:?}", args.get(2));
+                println!("{{}}");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let cli = Cli::parse();
+    let ctx = Ctx::from_env();
+    let (label, result) = match cli.command {
+        Command::Hook { .. } => unreachable!("handled above"),
+        Command::Status { cwd, json } => {
+            let cwd = cwd_or_current(cwd);
+            match status::status(&ctx, &cwd) {
+                Ok(v) if json => {
+                    println!("{v}");
+                    return ExitCode::SUCCESS;
+                }
+                Ok(v) => {
+                    println!("{}", status::render_human(&v));
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => ("status", Err(e)),
+            }
+        }
+        Command::RepoId { cwd, json } => {
+            let info = resolve_repo(&cwd_or_current(cwd));
+            if json {
+                println!("{}", serde_json::to_string(&info).unwrap_or_default());
+            } else {
+                println!("{}", info.repo_id);
+            }
+            return ExitCode::SUCCESS;
+        }
+        Command::Consolidate { step } => match step {
+            ConsolidateStep::Prepare { cwd, days, limit, current_conversation, include_subagents, all_repos } => {
+                let opts = PrepareOpts {
+                    cwd: agy_memory_cli::repo_id::canonical_or_lexical(&cwd_or_current(cwd)),
+                    days,
+                    limit,
+                    current_conversation,
+                    include_subagents,
+                    all_repos,
+                };
+                ("consolidate prepare", consolidate::prepare(&ctx, &opts))
+            }
+            ConsolidateStep::ApplyPhase1 { run_id, input } => {
+                ("consolidate apply-phase1", consolidate::apply_phase1(&ctx, &run_id, &input))
+            }
+            ConsolidateStep::Finalize { run_id, no_engram_sync } => {
+                ("consolidate finalize", consolidate::finalize(&ctx, &run_id, no_engram_sync))
+            }
+        },
+    };
+    match result {
+        Ok(v) => {
+            println!("{v}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            println!("{}", json!({ "error": format!("{err:#}"), "command": label }));
+            eprintln!("agy-memory {label}: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

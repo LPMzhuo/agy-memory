@@ -1,0 +1,541 @@
+//! Git-baseline workspace helpers for incremental Phase 2 consolidation.
+//!
+//! Derived from `openai/codex` `codex-rs/memories/write/src/workspace.rs` (Apache-2.0),
+//! decoupled from `codex-git-utils` and `tokio` via standard `git` CLI invocations.
+
+use crate::error::CoreError;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Generated diff file the Phase 2 consolidation agent reads before editing memories.
+pub const WORKSPACE_DIFF_FILENAME: &str = "phase2_workspace_diff.md";
+/// Maximum UTF-8 bytes of unified diff written into `phase2_workspace_diff.md`.
+pub const WORKSPACE_DIFF_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+const DEFAULT_GITIGNORE: &str = "state.db*\n.staging/\nphase2_workspace_diff.md\n";
+
+/// File change status relative to the previous memory git baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+impl ChangeStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Added | Self::Untracked => "A",
+            Self::Modified => "M",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+        }
+    }
+}
+
+/// A single changed path in the memory workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceChange {
+    pub status: ChangeStatus,
+    pub path: String,
+}
+
+/// Structured diff between the last baseline commit and the current worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceDiff {
+    pub changes: Vec<WorkspaceChange>,
+    pub unified_diff: String,
+}
+
+impl WorkspaceDiff {
+    pub fn has_changes(&self) -> bool {
+        !self.changes.is_empty()
+    }
+}
+
+/// Ensures `root` is a valid standalone git repository with an initial baseline commit.
+///
+/// If `.git` is missing or corrupted (or points to a parent repository), re-initializes
+/// a fresh repository inside `root` without deleting existing memory files. Any stale
+/// `phase2_workspace_diff.md` is removed so it never enters the diff or commit.
+pub fn ensure_git_repo(root: &Path) -> Result<(), CoreError> {
+    fs::create_dir_all(root).map_err(|e| CoreError::io(root, e))?;
+    let meta = fs::symlink_metadata(root).map_err(|e| CoreError::io(root, e))?;
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::InvalidPath(format!(
+            "memory workspace cannot be a symbolic link: {}",
+            root.display()
+        )));
+    }
+
+    remove_workspace_diff(root)?;
+
+    let gitignore_path = root.join(".gitignore");
+    if !gitignore_path.exists() {
+        fs::write(&gitignore_path, DEFAULT_GITIGNORE)
+            .map_err(|e| CoreError::io(&gitignore_path, e))?;
+    }
+
+    if !is_own_valid_git_repo(root) {
+        let dot_git = root.join(".git");
+        if dot_git.exists() {
+            if dot_git.is_dir() {
+                fs::remove_dir_all(&dot_git).map_err(|e| CoreError::io(&dot_git, e))?;
+            } else {
+                fs::remove_file(&dot_git).map_err(|e| CoreError::io(&dot_git, e))?;
+            }
+        }
+        run_git(root, &["init", "-b", "main"])?;
+    }
+
+    // Configure local identity & UTF-8 path rendering so commits never depend on global git config.
+    run_git(root, &["config", "user.name", "agy-memory"])?;
+    run_git(root, &["config", "user.email", "agy-memory@local"])?;
+    run_git(root, &["config", "core.quotepath", "false"])?;
+
+    if current_head_sha(root)?.is_none() {
+        // Commit only `.gitignore` (or an empty commit) so existing memory files show as Added
+        // in the first Phase 2 diff.
+        if gitignore_path.exists() {
+            run_git(root, &["add", "--", ".gitignore"])?;
+            run_git(
+                root,
+                &["commit", "-m", "chore(memory): initialize baseline"],
+            )?;
+        } else {
+            run_git(
+                root,
+                &[
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "chore(memory): initialize baseline",
+                ],
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns `true` if the memory workspace has uncommitted tracked or untracked changes
+/// (excluding `phase2_workspace_diff.md` and gitignored files).
+pub fn has_workspace_changes(root: &Path) -> Result<bool, CoreError> {
+    remove_workspace_diff(root)?;
+    let status = run_git(root, &["status", "--porcelain=v1", "-uall", "--no-renames"])?;
+    Ok(!status.trim().is_empty())
+}
+
+/// Computes the structured workspace diff against `HEAD`, including untracked files.
+pub fn compute_workspace_diff(root: &Path) -> Result<WorkspaceDiff, CoreError> {
+    remove_workspace_diff(root)?;
+    let status_out = run_git(root, &["status", "--porcelain=v1", "-uall", "--no-renames"])?;
+
+    let mut changes = Vec::new();
+    let mut untracked_paths = Vec::new();
+
+    for line in status_out.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[..2];
+        let raw_path = &line[3..];
+        let path = unquote_git_path(raw_path);
+        if path == WORKSPACE_DIFF_FILENAME {
+            continue;
+        }
+        let status = match code {
+            "??" => {
+                untracked_paths.push(path.clone());
+                ChangeStatus::Untracked
+            }
+            c if c.contains('D') => ChangeStatus::Deleted,
+            c if c.contains('A') => ChangeStatus::Added,
+            c if c.contains('R') => ChangeStatus::Renamed,
+            _ => ChangeStatus::Modified,
+        };
+        changes.push(WorkspaceChange { status, path });
+    }
+
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    untracked_paths.sort();
+
+    let mut unified_diff = String::new();
+    if current_head_sha(root)?.is_some() {
+        let tracked_diff = run_git(root, &["diff", "--no-color", "HEAD"])?;
+        if !tracked_diff.is_empty() {
+            unified_diff.push_str(&tracked_diff);
+            if !unified_diff.ends_with('\n') {
+                unified_diff.push('\n');
+            }
+        }
+    }
+
+    for rel_path in &untracked_paths {
+        append_untracked_file_diff(root, rel_path, &mut unified_diff)?;
+    }
+
+    Ok(WorkspaceDiff {
+        changes,
+        unified_diff,
+    })
+}
+
+/// Computes the workspace diff against the last baseline commit and writes
+/// `phase2_workspace_diff.md` inside `root`.
+pub fn generate_workspace_diff(root: &Path) -> Result<(WorkspaceDiff, PathBuf), CoreError> {
+    let diff = compute_workspace_diff(root)?;
+    let diff_path = root.join(WORKSPACE_DIFF_FILENAME);
+    let rendered = render_workspace_diff_file(&diff);
+    fs::write(&diff_path, rendered).map_err(|e| CoreError::io(&diff_path, e))?;
+    Ok((diff, diff_path))
+}
+
+/// Renders `phase2_workspace_diff.md` content with bounded unified diff output.
+pub fn render_workspace_diff_file(diff: &WorkspaceDiff) -> String {
+    let mut rendered = String::from(
+        "# Memory Workspace Diff\n\n\
+         Generated before Phase 2 memory consolidation. Read this file first and do not edit it.\n\n\
+         ## Status\n",
+    );
+
+    if !diff.has_changes() {
+        rendered.push_str("- none\n");
+        return rendered;
+    }
+
+    for change in &diff.changes {
+        let _ = writeln!(rendered, "- {} {}", change.status.label(), change.path);
+    }
+    rendered.push_str("\n## Diff\n\n```diff\n");
+    append_bounded_diff(&mut rendered, &diff.unified_diff);
+    rendered.push_str("```\n");
+    rendered
+}
+
+/// Removes `phase2_workspace_diff.md` if present.
+pub fn remove_workspace_diff(root: &Path) -> Result<(), CoreError> {
+    let path = root.join(WORKSPACE_DIFF_FILENAME);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::io(&path, err)),
+    }
+}
+
+/// Commits the current memory workspace as the new git baseline.
+///
+/// Always removes `phase2_workspace_diff.md` and stray symlinks BEFORE staging so
+/// temporary diff content is never committed. Returns `Ok(Some(sha))` when a new
+/// commit was created, or `Ok(None)` when the workspace had no changes to commit.
+pub fn commit_baseline(root: &Path, message: &str) -> Result<Option<String>, CoreError> {
+    remove_workspace_diff(root)?;
+    remove_memory_symlinks(root)?;
+
+    run_git(root, &["add", "-A"])?;
+    let staged_clean = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--cached", "--quiet"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .map_err(CoreError::io_plain)?;
+
+    if staged_clean.success() {
+        return Ok(None);
+    }
+
+    run_git(root, &["commit", "-m", message])?;
+    current_head_sha(root)
+}
+
+/// Returns the current `HEAD` commit SHA, or `None` if the repo has no commits yet.
+pub fn current_head_sha(root: &Path) -> Result<Option<String>, CoreError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(CoreError::io_plain)?;
+
+    if output.status.success() {
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if sha.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(sha))
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+/// Removes any symbolic links anywhere inside `root` (skipping `.git`), mirroring Codex's
+/// symlink defense in `workspace.rs`.
+pub fn remove_memory_symlinks(root: &Path) -> Result<usize, CoreError> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut removed = 0usize;
+
+    while let Some(dir) = dirs.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(CoreError::io(&dir, err)),
+        };
+
+        for entry in entries {
+            let entry = entry.map_err(|e| CoreError::io(&dir, e))?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|e| CoreError::io(&path, e))?;
+            if file_type.is_symlink() {
+                fs::remove_file(&path).map_err(|e| CoreError::io(&path, e))?;
+                removed += 1;
+            } else if file_type.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
+fn is_own_valid_git_repo(root: &Path) -> bool {
+    if !root.join(".git").exists() {
+        return false;
+    }
+    let Ok(toplevel) = run_git(root, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let Ok(expected) = fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(actual) = fs::canonicalize(toplevel.trim()) else {
+        return false;
+    };
+    expected == actual
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Result<String, CoreError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(CoreError::io_plain)?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let message = if stderr.is_empty() { stdout } else { stderr };
+        return Err(CoreError::Git {
+            command: format!("git {}", args.join(" ")),
+            message,
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn append_untracked_file_diff(
+    root: &Path,
+    rel_path: &str,
+    out: &mut String,
+) -> Result<(), CoreError> {
+    let full_path = root.join(rel_path);
+    let meta = match fs::symlink_metadata(&full_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(CoreError::io(&full_path, err)),
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+
+    let bytes = fs::read(&full_path).map_err(|e| CoreError::io(&full_path, e))?;
+    let _ = writeln!(out, "diff --git a/{rel_path} b/{rel_path}");
+    let _ = writeln!(out, "new file mode 100644");
+    let _ = writeln!(out, "--- /dev/null");
+    let _ = writeln!(out, "+++ b/{rel_path}");
+
+    match String::from_utf8(bytes) {
+        Ok(text) => {
+            if !text.is_empty() {
+                let lines: Vec<&str> = text.lines().collect();
+                let _ = writeln!(out, "@@ -0,0 +1,{} @@", lines.len());
+                for line in lines {
+                    let _ = writeln!(out, "+{line}");
+                }
+            }
+        }
+        Err(_) => {
+            let _ = writeln!(out, "Binary files /dev/null and b/{rel_path} differ");
+        }
+    }
+    Ok(())
+}
+
+fn append_bounded_diff(rendered: &mut String, diff: &str) {
+    if diff.len() <= WORKSPACE_DIFF_MAX_BYTES {
+        rendered.push_str(diff);
+        if !diff.ends_with('\n') {
+            rendered.push('\n');
+        }
+        return;
+    }
+
+    let boundary = previous_char_boundary(diff, WORKSPACE_DIFF_MAX_BYTES);
+    rendered.push_str(&diff[..boundary]);
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    let _ = writeln!(
+        rendered,
+        "\n[workspace diff truncated at {WORKSPACE_DIFF_MAX_BYTES} bytes]"
+    );
+}
+
+fn previous_char_boundary(value: &str, max_bytes: usize) -> usize {
+    if max_bytes >= value.len() {
+        return value.len();
+    }
+    let mut index = max_bytes;
+    while !value.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn git_baseline_lifecycle_and_diff_cleanup() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        ensure_git_repo(&root).unwrap();
+
+        assert!(!has_workspace_changes(&root).unwrap());
+        assert!(current_head_sha(&root).unwrap().is_some());
+
+        // Write new memory file -> must appear in diff.
+        fs::create_dir_all(root.join("global")).unwrap();
+        fs::write(root.join("global/MEMORY.md"), "# Task Group: Demo\n").unwrap();
+        assert!(has_workspace_changes(&root).unwrap());
+
+        let (diff, diff_path) = generate_workspace_diff(&root).unwrap();
+        assert!(diff.has_changes());
+        assert_eq!(diff.changes.len(), 1);
+        assert_eq!(diff.changes[0].path, "global/MEMORY.md");
+        assert!(diff_path.exists());
+        let diff_file_text = fs::read_to_string(&diff_path).unwrap();
+        assert!(diff_file_text.contains("- A global/MEMORY.md"));
+        assert!(diff_file_text.contains("+# Task Group: Demo"));
+
+        // Commit baseline -> removes phase2_workspace_diff.md before committing.
+        let sha = commit_baseline(&root, "chore(memory): test commit")
+            .unwrap()
+            .expect("commit sha expected");
+        assert!(!sha.is_empty());
+        assert!(
+            !root.join(WORKSPACE_DIFF_FILENAME).exists(),
+            "diff file must be removed before commit"
+        );
+        assert!(!has_workspace_changes(&root).unwrap());
+
+        // Committing again with clean tree returns None.
+        assert_eq!(
+            commit_baseline(&root, "chore(memory): noop").unwrap(),
+            None
+        );
+
+        // Modify tracked file -> shows as Modified in next diff.
+        fs::write(
+            root.join("global/MEMORY.md"),
+            "# Task Group: Demo\nUpdated line\n",
+        )
+        .unwrap();
+        let (diff2, _) = generate_workspace_diff(&root).unwrap();
+        assert_eq!(diff2.changes.len(), 1);
+        assert_eq!(diff2.changes[0].status, ChangeStatus::Modified);
+        assert!(diff2.unified_diff.contains("+Updated line"));
+
+        // Delete tracked file -> shows as Deleted in next diff.
+        fs::remove_file(root.join("global/MEMORY.md")).unwrap();
+        let (diff3, _) = generate_workspace_diff(&root).unwrap();
+        assert_eq!(diff3.changes.len(), 1);
+        assert_eq!(diff3.changes[0].status, ChangeStatus::Deleted);
+        assert!(diff3.unified_diff.contains("-# Task Group: Demo"));
+    }
+
+    #[test]
+    fn recovers_from_corrupt_git_dir() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("MEMORY.md"), "existing memory\n").unwrap();
+
+        ensure_git_repo(&root).unwrap();
+        let (diff, _) = generate_workspace_diff(&root).unwrap();
+        assert!(diff.has_changes());
+        assert_eq!(diff.changes[0].path, "MEMORY.md");
+    }
+
+    #[test]
+    fn render_workspace_diff_file_bounds_large_diff() {
+        let diff = WorkspaceDiff {
+            changes: vec![WorkspaceChange {
+                status: ChangeStatus::Modified,
+                path: "global/MEMORY.md".to_string(),
+            }],
+            unified_diff: "a".repeat(WORKSPACE_DIFF_MAX_BYTES + 128),
+        };
+        let rendered = render_workspace_diff_file(&diff);
+        assert!(rendered.contains("- M global/MEMORY.md"));
+        assert!(rendered.contains("[workspace diff truncated at 4194304 bytes]"));
+        assert!(rendered.ends_with("```\n"));
+    }
+
+    #[test]
+    fn previous_char_boundary_handles_multibyte_utf8() {
+        let text = "a中";
+        assert_eq!(previous_char_boundary(text, 2), 1);
+        assert_eq!(previous_char_boundary(text, 4), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_baseline_removes_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        ensure_git_repo(&root).unwrap();
+        fs::write(root.join("real.md"), "ok\n").unwrap();
+        symlink(root.join("real.md"), root.join("link.md")).unwrap();
+
+        let _ = commit_baseline(&root, "chore(memory): test symlink removal").unwrap();
+        assert!(!root.join("link.md").exists());
+        assert!(root.join("real.md").exists());
+    }
+}

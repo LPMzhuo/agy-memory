@@ -1,0 +1,31 @@
+[package]
+name = "agy-memory-cli"
+description = "Antigravity dual-layer memory runtime (Engram + Codex-style consolidation): hooks, consolidation pipeline and status CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "agy_memory_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agy-memory"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+codex-memory-core = { workspace = true }
+hex = { workspace = true }
+regex = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+walkdir = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
