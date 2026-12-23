@@ -1,0 +1,269 @@
+export interface ProjectStat {
+  name: string;
+  active_count: number;
+  search_hits: number;
+}
+
+export interface TypeStat {
+  name: string;
+  count: number;
+}
+
+export interface TopRecalledItem {
+  id: number;
+  title: string;
+  project: string;
+  mem_type: string;
+  usage_count: number;
+  last_usage: string | null;
+  pinned: boolean;
+}
+
+export interface SummaryHealth {
+  scope: string;
+  label: string;
+  exists: boolean;
+  chars: number;
+  max_chars: number;
+  est_tokens: number;
+  max_tokens: number;
+  over_budget: boolean;
+  valid_v1: boolean;
+  injection_count: number;
+  last_injected: string | null;
+}
+
+export interface LastConsolidation {
+  finished_at: string | null;
+  commit_sha: string | null;
+  sessions_processed: number;
+}
+
+export interface OverviewData {
+  active_memories: number;
+  deleted_memories: number;
+  important_memories: number;
+  total_exact_recalls: number;
+  total_search_hits: number;
+  projects: ProjectStat[];
+  types: TypeStat[];
+  top_recalled: TopRecalledItem[];
+  summaries: SummaryHealth[];
+  backlog_sessions: number;
+  auto_consolidate_enabled: boolean;
+  auto_model: string;
+  manual_model: string;
+  last_consolidation: LastConsolidation | null;
+}
+
+export interface OpenDashboardPayload {
+  overview: OverviewData;
+}
+
+export type MemorySortBy = 'usage' | 'created' | 'updated';
+
+export interface ListMemoriesParams {
+  query?: string;
+  project?: string;
+  mem_type?: string;
+  important_only?: boolean;
+  deleted_only?: boolean;
+  sort_by?: MemorySortBy;
+  limit?: number;
+  offset?: number;
+}
+
+export interface MemoryListItem {
+  id: number;
+  title: string;
+  preview: string;
+  mem_type: string;
+  project: string;
+  scope: string;
+  topic_key: string | null;
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+  revision_count: number;
+  usage_count: number;
+  last_usage: string | null;
+  is_important: boolean;
+}
+
+export interface ListMemoriesResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: MemoryListItem[];
+}
+
+export interface MemoryDetail {
+  id: number;
+  title: string;
+  content: string;
+  mem_type: string;
+  project: string;
+  scope: string;
+  topic_key: string | null;
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+  revision_count: number;
+  duplicate_count: number;
+  usage_count: number;
+  last_usage: string | null;
+  is_important: boolean;
+  paired_rollout_rel_path: string | null;
+}
+
+export type MemoryMutationAction =
+  | 'pin'
+  | 'unpin'
+  | 'soft_delete'
+  | 'batch_soft_delete'
+  | 'restore'
+  | 'hard_delete';
+
+export interface MutateMemoryParams {
+  action: MemoryMutationAction;
+  ids: number[];
+  force_pinned?: boolean;
+}
+
+export interface MutateMemoryResponse {
+  ok: boolean;
+  affected: number;
+  action: string;
+  pinned_blocked_ids?: number[];
+  message?: string;
+}
+
+export interface HandbookScopeItem {
+  scope: string;
+  label: string;
+  has_summary: boolean;
+  has_memory_md: boolean;
+  rollout_count: number;
+}
+
+export interface HandbookSummaryDoc {
+  rel_path: string;
+  exists: boolean;
+  content: string;
+  chars: number;
+  max_chars: number;
+  est_tokens: number;
+  max_tokens: number;
+  over_budget: boolean;
+  valid_v1: boolean;
+  usage_count: number;
+  last_usage: string | null;
+}
+
+export interface HandbookMemoryMdDoc {
+  rel_path: string;
+  exists: boolean;
+  content: string;
+  chars: number;
+  est_tokens: number;
+  usage_count: number;
+  last_usage: string | null;
+}
+
+export interface RolloutSummaryItem {
+  rel_path: string;
+  filename: string;
+  created_at: string;
+  size_bytes: number;
+  usage_count: number;
+  last_usage: string | null;
+  paired_engram_topic: string | null;
+}
+
+export interface GitCommitItem {
+  sha: string;
+  short_sha: string;
+  date: string;
+  message: string;
+}
+
+export interface HandbooksResponse {
+  selected_scope: string;
+  scopes: HandbookScopeItem[];
+  memory_summary: HandbookSummaryDoc;
+  memory_md: HandbookMemoryMdDoc;
+  rollouts: RolloutSummaryItem[];
+  commits: GitCommitItem[];
+}
+
+export interface RolloutDetail {
+  rel_path: string;
+  filename: string;
+  content: string;
+  created_at: string;
+  size_bytes: number;
+  usage_count: number;
+  last_usage: string | null;
+  paired_engram_topic: string | null;
+}
+
+export type MutateHandbookParams =
+  | {
+      action: 'delete_rollout';
+      rel_path: string;
+      also_soft_delete_engram?: boolean;
+    }
+  | {
+      action: 'revert_to_commit';
+      commit_sha: string;
+    };
+
+export interface MutateHandbookResponse {
+  ok: boolean;
+  action: string;
+  commit_sha: string | null;
+  engram_soft_deleted: number;
+  message: string;
+}
+
+export interface ConfigData {
+  auto_consolidate: {
+    enabled: boolean;
+    model: string;
+    min_sessions: number;
+    max_hours: number;
+  };
+  manual_consolidate: {
+    model: string;
+  };
+}
+
+export interface EnvOverrideInfo {
+  env_var: string;
+  value: string;
+}
+
+export interface ConfigResponse {
+  config: ConfigData;
+  effective: ConfigData;
+  env_overrides: Record<string, EnvOverrideInfo>;
+  config_path: string;
+  model_presets: string[];
+  saved?: boolean;
+}
+
+export type ActiveTab = 'overview' | 'handbooks' | 'config';
+
+export const DEFAULT_CONFIG: ConfigData = {
+  auto_consolidate: {
+    enabled: true,
+    model: 'Gemini Helium (Low)',
+    min_sessions: 5,
+    max_hours: 24,
+  },
+  manual_consolidate: {
+    model: 'Gemini Helium (Medium)',
+  },
+};

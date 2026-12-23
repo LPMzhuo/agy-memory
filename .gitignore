@@ -11,3 +11,5 @@ Thumbs.db
 .env
 *.tmp
 *.log
+# Ignore Node dependencies; track /ui/dist/index.html so offline `cargo build` succeeds out of a fresh clone.
+/ui/node_modules

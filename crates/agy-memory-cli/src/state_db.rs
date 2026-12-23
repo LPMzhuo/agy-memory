@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 
 pub const SCHEMA_VERSION: i64 = 3;
@@ -220,6 +220,26 @@ impl StateDb {
         let db = StateDb { conn, path: path.to_path_buf() };
         db.migrate()?;
         Ok(db)
+    }
+
+    /// Open an existing `state.db` strictly read-only without creating or migrating it.
+    /// Returns `Ok(None)` when the file does not exist.
+    pub fn open_readonly(path: &Path) -> Result<Option<StateDb>> {
+        Self::open_readonly_with_timeout(path, Duration::from_millis(2000))
+    }
+
+    pub fn open_readonly_with_timeout(path: &Path, busy: Duration) -> Result<Option<StateDb>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open read-only {}", path.display()))?;
+        conn.busy_timeout(busy)?;
+        let _ = conn.execute_batch("PRAGMA query_only = ON;");
+        Ok(Some(StateDb { conn, path: path.to_path_buf() }))
     }
 
     /// Like [`open`](Self::open), but if the file is not a usable SQLite DB it

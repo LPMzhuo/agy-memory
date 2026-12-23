@@ -9,6 +9,12 @@
       "env": {
         "ENGRAM_NO_UPDATE_CHECK": "1"
       }
+    },
+    "memory-ui": {
+      "command": "/usr/local/bin/agy-memory",
+      "args": [
+        "mcp-ui"
+      ]
     }
   }
 }

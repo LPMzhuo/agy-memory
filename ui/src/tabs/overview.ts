@@ -1,0 +1,725 @@
+import type {
+  ListMemoriesResponse,
+  MemoryListItem,
+  MemorySortBy,
+  OverviewData,
+  SummaryHealth,
+} from '../types';
+import {
+  budgetTone,
+  escapeHtml,
+  formatLocalTime,
+  formatNumber,
+  formatRelativeTime,
+  ICONS,
+  pct,
+  typeLabel,
+  typeToneClass,
+} from '../utils';
+
+export interface OverviewFilterState {
+  query: string;
+  project: string;
+  mem_type: string;
+  important_only: boolean;
+  deleted_only: boolean;
+  sort_by: MemorySortBy;
+  limit: number;
+  offset: number;
+}
+
+export interface OverviewTabCallbacks {
+  onFilterChange: (patch: Partial<OverviewFilterState>, resetOffset?: boolean) => void;
+  onQueryInput: (query: string) => void;
+  onPageChange: (nextOffset: number) => void;
+  onToggleSelect: (id: number, checked: boolean) => void;
+  onToggleSelectAll: (ids: number[], checked: boolean) => void;
+  onClearSelection: () => void;
+  onOpenMemoryDetail: (id: number) => void;
+  onTogglePin: (item: MemoryListItem) => void;
+  onSoftDelete: (items: MemoryListItem[]) => void;
+  onRestore: (ids: number[]) => void;
+  onHardDelete: (items: MemoryListItem[]) => void;
+  onBatchPin: (ids: number[], pin: boolean) => void;
+}
+
+export interface OverviewViewModel {
+  overview: OverviewData | null;
+  list: ListMemoriesResponse | null;
+  listLoading: boolean;
+  listError: string | null;
+  filter: OverviewFilterState;
+  selectedIds: Set<number>;
+}
+
+function pickSummaryBars(summaries: SummaryHealth[]): SummaryHealth[] {
+  if (!summaries || summaries.length === 0) return [];
+  const globalSum = summaries.find((s) => s.scope === 'global');
+  const projectSums = summaries.filter((s) => s.scope !== 'global');
+  projectSums.sort((a, b) => {
+    if (a.over_budget !== b.over_budget) return a.over_budget ? -1 : 1;
+    const ratioA = a.max_tokens > 0 ? a.est_tokens / a.max_tokens : a.chars;
+    const ratioB = b.max_tokens > 0 ? b.est_tokens / b.max_tokens : b.chars;
+    return ratioB - ratioA;
+  });
+  const picked: SummaryHealth[] = [];
+  if (globalSum) picked.push(globalSum);
+  if (projectSums.length > 0) picked.push(projectSums[0]);
+  return picked;
+}
+
+export class OverviewTabView {
+  private container: HTMLElement | null = null;
+  private kpiEl: HTMLElement | null = null;
+  private toolbarMetaEl: HTMLElement | null = null;
+  private bulkEl: HTMLElement | null = null;
+  private tableEl: HTMLElement | null = null;
+  private searchInput: HTMLInputElement | null = null;
+  private clearSearchBtn: HTMLButtonElement | null = null;
+  private projectSelect: HTMLSelectElement | null = null;
+  private typeSelect: HTMLSelectElement | null = null;
+  private sortSelect: HTMLSelectElement | null = null;
+  private importantBtn: HTMLButtonElement | null = null;
+  private trashBtn: HTMLButtonElement | null = null;
+  private callbacks: OverviewTabCallbacks;
+  private currentItems: MemoryListItem[] = [];
+
+  constructor(callbacks: OverviewTabCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  mount(container: HTMLElement, vm: OverviewViewModel): void {
+    this.container = container;
+    this.container.innerHTML = `
+      <div data-ov-kpi></div>
+      <div class="toolbar" data-ov-toolbar>
+        <div class="search-box">
+          <span class="search-icon">${ICONS.search}</span>
+          <input
+            type="text"
+            class="search-input"
+            data-ov-search
+            placeholder="搜索标题、正文、主题键…"
+            autocomplete="off"
+          />
+          <button type="button" class="search-clear" data-ov-search-clear aria-label="清空搜索" style="display:none;">×</button>
+        </div>
+        <select class="select-input" data-ov-project aria-label="按项目筛选"></select>
+        <select class="select-input" data-ov-type aria-label="按类型筛选"></select>
+        <button type="button" class="pill-toggle" data-ov-important>${ICONS.star}<span>仅看重要</span></button>
+        <button type="button" class="pill-toggle" data-ov-trash>${ICONS.trash}<span data-ov-trash-label>回收站 (0)</span></button>
+        <span class="toolbar-spacer"></span>
+        <select class="select-input" data-ov-sort aria-label="排序方式">
+          <option value="usage">召回最多</option>
+          <option value="created">最新存入</option>
+          <option value="updated">最近更新</option>
+        </select>
+      </div>
+      <div data-ov-bulk></div>
+      <div class="panel" data-ov-table></div>
+    `;
+
+    this.kpiEl = this.container.querySelector('[data-ov-kpi]');
+    this.toolbarMetaEl = this.container.querySelector('[data-ov-trash-label]');
+    this.bulkEl = this.container.querySelector('[data-ov-bulk]');
+    this.tableEl = this.container.querySelector('[data-ov-table]');
+    this.searchInput = this.container.querySelector('[data-ov-search]');
+    this.clearSearchBtn = this.container.querySelector('[data-ov-search-clear]');
+    this.projectSelect = this.container.querySelector('[data-ov-project]');
+    this.typeSelect = this.container.querySelector('[data-ov-type]');
+    this.sortSelect = this.container.querySelector('[data-ov-sort]');
+    this.importantBtn = this.container.querySelector('[data-ov-important]');
+    this.trashBtn = this.container.querySelector('[data-ov-trash]');
+
+    this.searchInput?.addEventListener('input', () => {
+      const val = this.searchInput?.value ?? '';
+      if (this.clearSearchBtn) {
+        this.clearSearchBtn.style.display = val ? 'inline-flex' : 'none';
+      }
+      this.callbacks.onQueryInput(val);
+    });
+
+    this.clearSearchBtn?.addEventListener('click', () => {
+      if (this.searchInput) {
+        this.searchInput.value = '';
+        this.searchInput.focus();
+      }
+      if (this.clearSearchBtn) this.clearSearchBtn.style.display = 'none';
+      this.callbacks.onQueryInput('');
+    });
+
+    this.projectSelect?.addEventListener('change', () => {
+      this.callbacks.onFilterChange({ project: this.projectSelect?.value ?? '' }, true);
+    });
+
+    this.typeSelect?.addEventListener('change', () => {
+      this.callbacks.onFilterChange({ mem_type: this.typeSelect?.value ?? '' }, true);
+    });
+
+    this.sortSelect?.addEventListener('change', () => {
+      const val = (this.sortSelect?.value ?? 'usage') as MemorySortBy;
+      this.callbacks.onFilterChange({ sort_by: val }, true);
+    });
+
+    this.importantBtn?.addEventListener('click', () => {
+      const active = this.importantBtn?.classList.contains('active') ?? false;
+      this.callbacks.onFilterChange({ important_only: !active }, true);
+    });
+
+    this.trashBtn?.addEventListener('click', () => {
+      const active = this.trashBtn?.classList.contains('active-danger') ?? false;
+      this.callbacks.onFilterChange({ deleted_only: !active }, true);
+    });
+
+    this.update(vm);
+  }
+
+  update(vm: OverviewViewModel): void {
+    if (!this.container) return;
+    this.currentItems = vm.list?.items ?? [];
+    this.renderKpis(vm);
+    this.syncToolbar(vm);
+    this.renderBulkBar(vm);
+    this.renderTable(vm);
+  }
+
+  private renderKpis(vm: OverviewViewModel): void {
+    if (!this.kpiEl) return;
+    const ov = vm.overview;
+    if (!ov) {
+      this.kpiEl.innerHTML = `
+        <div class="kpi-grid">
+          <div class="kpi-card"><div class="kpi-header">有效记忆总量</div><div class="kpi-value">—</div><div class="kpi-sub">加载中…</div></div>
+          <div class="kpi-card"><div class="kpi-header">累计精确召回</div><div class="kpi-value">—</div><div class="kpi-sub">加载中…</div></div>
+          <div class="kpi-card"><div class="kpi-header">开场摘要预算</div><div class="kpi-value">—</div><div class="kpi-sub">加载中…</div></div>
+          <div class="kpi-card"><div class="kpi-header">后台整理状态</div><div class="kpi-value">—</div><div class="kpi-sub">加载中…</div></div>
+        </div>
+      `;
+      return;
+    }
+
+    const topProjects = [...ov.projects]
+      .sort((a, b) => b.active_count - a.active_count)
+      .slice(0, 4);
+
+    const topRecalled = ov.top_recalled.slice(0, 2);
+    const summaryBars = pickSummaryBars(ov.summaries);
+
+    const lastCons = ov.last_consolidation;
+    const lastConsText = lastCons?.finished_at
+      ? `${formatRelativeTime(lastCons.finished_at)} · 处理 ${formatNumber(lastCons.sessions_processed)} 条`
+      : '暂无整理记录';
+
+    this.kpiEl.innerHTML = `
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-header">
+            <span>有效记忆总量</span>
+            <span class="badge badge-info">重要 ${formatNumber(ov.important_memories)}</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value">${formatNumber(ov.active_memories)}</span>
+            <span class="kpi-sub">回收站 ${formatNumber(ov.deleted_memories)}</span>
+          </div>
+          <div class="kpi-chips">
+            ${
+              topProjects.length > 0
+                ? topProjects
+                    .map(
+                      (p) =>
+                        `<button type="button" class="chip-btn ${
+                          vm.filter.project === p.name ? 'active' : ''
+                        }" data-kpi-project="${escapeHtml(p.name)}" title="按项目 ${escapeHtml(
+                          p.name,
+                        )} 筛选 (${p.active_count} 条)">${escapeHtml(p.name)} · ${formatNumber(
+                          p.active_count,
+                        )}</button>`,
+                    )
+                    .join('')
+                : `<span class="kpi-sub">暂无项目分布</span>`
+            }
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-header">
+            <span>累计精确召回</span>
+            <span class="badge badge-neutral">搜索热度 ${formatNumber(ov.total_search_hits)}</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value">${formatNumber(ov.total_exact_recalls)}</span>
+            <span class="kpi-sub">单条 get / timeline 计次</span>
+          </div>
+          <div class="kpi-chips">
+            ${
+              topRecalled.length > 0
+                ? topRecalled
+                    .map(
+                      (r) =>
+                        `<button type="button" class="chip-btn" data-kpi-memory="${r.id}" title="${escapeHtml(
+                          r.title,
+                        )} (${r.usage_count} 次)">${r.pinned ? '★ ' : ''}${escapeHtml(r.title)} · ${formatNumber(
+                          r.usage_count,
+                        )}</button>`,
+                    )
+                    .join('')
+                : `<span class="kpi-sub">暂无高频召回条目</span>`
+            }
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-header">
+            <span>开场摘要预算</span>
+            <span class="kpi-sub">memory_summary.md</span>
+          </div>
+          ${
+            summaryBars.length > 0
+              ? summaryBars
+                  .map((s) => {
+                    const ratio = pct(s.est_tokens, s.max_tokens);
+                    const tone = budgetTone(s.est_tokens, s.max_tokens, s.over_budget);
+                    return `
+                      <div class="budget-row" title="${escapeHtml(s.label)}: ${s.chars}/${s.max_chars} 字符 · ${
+                        s.est_tokens
+                      }/${s.max_tokens} tokens · 注入 ${s.injection_count} 次">
+                        <div class="budget-meta">
+                          <span class="budget-label">${escapeHtml(s.label)} ${
+                            s.exists
+                              ? s.valid_v1
+                                ? '<span class="badge badge-success" style="padding:0 5px;font-size:10px;">v1</span>'
+                                : '<span class="badge badge-warning" style="padding:0 5px;font-size:10px;">待检</span>'
+                              : '<span class="badge badge-neutral" style="padding:0 5px;font-size:10px;">未建</span>'
+                          }</span>
+                          <span class="mono">${formatNumber(s.est_tokens)}/${formatNumber(
+                            s.max_tokens,
+                          )}t · 注入 ${formatNumber(s.injection_count)}</span>
+                        </div>
+                        <div class="progress-track">
+                          <div class="progress-fill ${tone}" style="width: ${ratio}%"></div>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')
+              : `<div class="kpi-sub">暂无已生成的开场摘要</div>`
+          }
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-header">
+            <span>后台整理积压</span>
+            <span class="badge ${ov.auto_consolidate_enabled ? 'badge-success' : 'badge-neutral'}">${
+              ov.auto_consolidate_enabled ? '自动已开启' : '自动已暂停'
+            }</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value">${formatNumber(ov.backlog_sessions)}</span>
+            <span class="kpi-sub">待整理会话</span>
+          </div>
+          <div class="kpi-sub" title="自动整理模型: ${escapeHtml(ov.auto_model)}&#10;手动整理模型: ${escapeHtml(
+            ov.manual_model,
+          )}">模型: ${escapeHtml(ov.auto_model)}</div>
+          <div class="kpi-sub" title="${escapeHtml(lastCons?.finished_at || '')}">${escapeHtml(lastConsText)}${
+            lastCons?.commit_sha ? ` · <span class="mono">${escapeHtml(lastCons.commit_sha.slice(0, 7))}</span>` : ''
+          }</div>
+        </div>
+      </div>
+    `;
+
+    this.kpiEl.querySelectorAll<HTMLButtonElement>('[data-kpi-project]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const proj = btn.dataset.kpiProject || '';
+        const next = vm.filter.project === proj ? '' : proj;
+        this.callbacks.onFilterChange({ project: next }, true);
+      });
+    });
+
+    this.kpiEl.querySelectorAll<HTMLButtonElement>('[data-kpi-memory]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.dataset.kpiMemory);
+        if (Number.isFinite(id)) this.callbacks.onOpenMemoryDetail(id);
+      });
+    });
+  }
+
+  private syncToolbar(vm: OverviewViewModel): void {
+    const ov = vm.overview;
+    if (this.searchInput && document.activeElement !== this.searchInput) {
+      this.searchInput.value = vm.filter.query;
+    }
+    if (this.clearSearchBtn) {
+      this.clearSearchBtn.style.display = vm.filter.query ? 'inline-flex' : 'none';
+    }
+
+    if (this.projectSelect) {
+      const projects = ov?.projects ?? [];
+      const optionsHtml = [
+        `<option value="">全部项目${ov ? ` (${projects.length})` : ''}</option>`,
+        ...projects.map(
+          (p) =>
+            `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)} (${formatNumber(
+              p.active_count,
+            )}${p.search_hits > 0 ? ` · 搜${formatNumber(p.search_hits)}` : ''})</option>`,
+        ),
+      ].join('');
+      if (this.projectSelect.innerHTML !== optionsHtml) {
+        this.projectSelect.innerHTML = optionsHtml;
+      }
+      this.projectSelect.value = vm.filter.project;
+    }
+
+    if (this.typeSelect) {
+      const types = ov?.types ?? [];
+      const optionsHtml = [
+        `<option value="">全部类型</option>`,
+        ...types.map(
+          (t) => `<option value="${escapeHtml(t.name)}">${escapeHtml(typeLabel(t.name))} (${formatNumber(t.count)})</option>`,
+        ),
+      ].join('');
+      if (this.typeSelect.innerHTML !== optionsHtml) {
+        this.typeSelect.innerHTML = optionsHtml;
+      }
+      this.typeSelect.value = vm.filter.mem_type;
+    }
+
+    if (this.sortSelect) {
+      this.sortSelect.value = vm.filter.sort_by;
+    }
+
+    if (this.importantBtn) {
+      this.importantBtn.classList.toggle('active', vm.filter.important_only);
+    }
+
+    if (this.trashBtn) {
+      this.trashBtn.classList.toggle('active-danger', vm.filter.deleted_only);
+    }
+    if (this.toolbarMetaEl) {
+      this.toolbarMetaEl.textContent = `回收站 (${formatNumber(ov?.deleted_memories ?? 0)})`;
+    }
+  }
+
+  private renderBulkBar(vm: OverviewViewModel): void {
+    if (!this.bulkEl) return;
+    const count = vm.selectedIds.size;
+    if (count === 0) {
+      this.bulkEl.innerHTML = '';
+      return;
+    }
+    const ids = Array.from(vm.selectedIds);
+    const selectedItems = this.currentItems.filter((it) => vm.selectedIds.has(it.id));
+
+    this.bulkEl.innerHTML = `
+      <div class="bulk-bar">
+        <div class="bulk-info">
+          <span>已选择 ${count} 条记忆</span>
+          <button type="button" class="btn btn-sm btn-ghost" data-bulk-clear>取消选择</button>
+        </div>
+        <div class="bulk-actions">
+          ${
+            vm.filter.deleted_only
+              ? `
+                <button type="button" class="btn btn-sm btn-primary" data-bulk-restore>${ICONS.restore}批量恢复</button>
+                <button type="button" class="btn btn-sm btn-danger" data-bulk-hard-delete>${ICONS.trash}批量永久清空</button>
+              `
+              : `
+                <button type="button" class="btn btn-sm" data-bulk-pin>${ICONS.pinFilled}批量置顶</button>
+                <button type="button" class="btn btn-sm" data-bulk-unpin>${ICONS.pin}取消置顶</button>
+                <button type="button" class="btn btn-sm btn-danger" data-bulk-soft-delete>${ICONS.trash}批量移入回收站</button>
+              `
+          }
+        </div>
+      </div>
+    `;
+
+    this.bulkEl.querySelector('[data-bulk-clear]')?.addEventListener('click', () => {
+      this.callbacks.onClearSelection();
+    });
+    this.bulkEl.querySelector('[data-bulk-pin]')?.addEventListener('click', () => {
+      this.callbacks.onBatchPin(ids, true);
+    });
+    this.bulkEl.querySelector('[data-bulk-unpin]')?.addEventListener('click', () => {
+      this.callbacks.onBatchPin(ids, false);
+    });
+    this.bulkEl.querySelector('[data-bulk-soft-delete]')?.addEventListener('click', () => {
+      const itemsToUse: MemoryListItem[] =
+        selectedItems.length === ids.length
+          ? selectedItems
+          : ids.map(
+              (id) =>
+                selectedItems.find((s) => s.id === id) ?? {
+                  id,
+                  title: `#${id}`,
+                  preview: '',
+                  mem_type: '',
+                  project: '',
+                  scope: '',
+                  topic_key: null,
+                  pinned: false,
+                  created_at: '',
+                  updated_at: '',
+                  deleted_at: null,
+                  revision_count: 1,
+                  usage_count: 0,
+                  last_usage: null,
+                  is_important: false,
+                },
+            );
+      this.callbacks.onSoftDelete(itemsToUse);
+    });
+    this.bulkEl.querySelector('[data-bulk-restore]')?.addEventListener('click', () => {
+      this.callbacks.onRestore(ids);
+    });
+    this.bulkEl.querySelector('[data-bulk-hard-delete]')?.addEventListener('click', () => {
+      const itemsToUse: MemoryListItem[] =
+        selectedItems.length === ids.length
+          ? selectedItems
+          : ids.map(
+              (id) =>
+                selectedItems.find((s) => s.id === id) ?? {
+                  id,
+                  title: `#${id}`,
+                  preview: '',
+                  mem_type: '',
+                  project: '',
+                  scope: '',
+                  topic_key: null,
+                  pinned: false,
+                  created_at: '',
+                  updated_at: '',
+                  deleted_at: 'deleted',
+                  revision_count: 1,
+                  usage_count: 0,
+                  last_usage: null,
+                  is_important: false,
+                },
+            );
+      this.callbacks.onHardDelete(itemsToUse);
+    });
+  }
+
+  private renderTable(vm: OverviewViewModel): void {
+    if (!this.tableEl) return;
+
+    if (vm.listError) {
+      this.tableEl.innerHTML = `
+        <div class="empty-state">
+          <div class="banner banner-danger" style="margin:0;">${ICONS.warning}<span>${escapeHtml(vm.listError)}</span></div>
+        </div>
+      `;
+      return;
+    }
+
+    if (vm.listLoading && !vm.list) {
+      this.tableEl.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-title">正在加载记忆列表…</div>
+        </div>
+      `;
+      return;
+    }
+
+    const items = vm.list?.items ?? [];
+    const total = vm.list?.total ?? 0;
+    const limit = vm.list?.limit ?? vm.filter.limit;
+    const offset = vm.list?.offset ?? vm.filter.offset;
+
+    if (items.length === 0) {
+      this.tableEl.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-title">${vm.filter.deleted_only ? '回收站为空' : '未找到匹配的记忆条目'}</div>
+          <div>${
+            vm.filter.deleted_only
+              ? '软删除的记忆会暂存在此处，可随时恢复或永久清空。'
+              : '可尝试放宽搜索词、项目或筛选条件。'
+          }</div>
+        </div>
+      `;
+      return;
+    }
+
+    const pageIds = items.map((it) => it.id);
+    const allChecked = pageIds.length > 0 && pageIds.every((id) => vm.selectedIds.has(id));
+    const someChecked = !allChecked && pageIds.some((id) => vm.selectedIds.has(id));
+
+    const rowsHtml = items
+      .map((item) => {
+        const checked = vm.selectedIds.has(item.id);
+        const subtitle = item.topic_key || item.preview || '';
+        const timeTooltip = `存入: ${item.created_at}\n更新: ${item.updated_at}${
+          item.deleted_at ? `\n删除: ${item.deleted_at}` : ''
+        }`;
+        return `
+          <tr class="clickable-row ${checked ? 'selected-row' : ''}" data-row-id="${item.id}">
+            <td class="col-check">
+              <input type="checkbox" data-row-check="${item.id}" ${checked ? 'checked' : ''} aria-label="选择记忆 #${
+                item.id
+              }" />
+            </td>
+            <td class="col-pin">
+              <button
+                type="button"
+                class="pin-btn ${item.pinned ? 'pinned' : ''}"
+                data-row-pin="${item.id}"
+                title="${item.pinned ? '取消置顶' : '置顶记忆'}"
+                aria-label="${item.pinned ? '取消置顶' : '置顶记忆'}"
+              >${item.pinned ? ICONS.pinFilled : ICONS.pin}</button>
+            </td>
+            <td>
+              <div class="cell-title-wrap">
+                <div class="cell-title-line">
+                  <span class="cell-title" title="${escapeHtml(item.title)}">${escapeHtml(
+                    item.title || `记忆 #${item.id}`,
+                  )}</span>
+                  ${item.is_important ? `<span class="badge badge-info" style="padding:0 5px;font-size:10px;">重要</span>` : ''}
+                </div>
+                ${
+                  subtitle
+                    ? `<div class="cell-sub ${item.topic_key ? 'mono' : ''}" title="${escapeHtml(
+                        subtitle,
+                      )}">${escapeHtml(subtitle)}</div>`
+                    : ''
+                }
+              </div>
+            </td>
+            <td>
+              <div class="cell-badges">
+                <span class="badge badge-neutral">${escapeHtml(item.project || 'global')}</span>
+                <span class="badge ${typeToneClass(item.mem_type)}">${escapeHtml(typeLabel(item.mem_type))}</span>
+              </div>
+            </td>
+            <td class="cell-time" title="${escapeHtml(timeTooltip)}">
+              ${escapeHtml(formatLocalTime(item.created_at))}
+              ${
+                item.revision_count > 1
+                  ? `<span class="cell-time-sub">v${item.revision_count} · ${escapeHtml(
+                      formatRelativeTime(item.updated_at),
+                    )}</span>`
+                  : ''
+              }
+            </td>
+            <td>
+              <div class="usage-cell" title="${escapeHtml(
+                item.last_usage ? `最近召回: ${item.last_usage}` : '尚未精确召回',
+              )}">
+                <span class="usage-count ${item.usage_count > 0 ? 'hot' : ''}">${formatNumber(item.usage_count)}</span>
+                <span class="muted" style="font-size:11.5px;">${escapeHtml(formatRelativeTime(item.last_usage))}</span>
+              </div>
+            </td>
+            <td class="col-actions">
+              <div class="row-actions">
+                ${
+                  vm.filter.deleted_only
+                    ? `
+                      <button type="button" class="btn btn-sm" data-row-restore="${item.id}">${ICONS.restore}恢复</button>
+                      <button type="button" class="btn btn-sm btn-danger" data-row-hard-delete="${item.id}">${ICONS.trash}清空</button>
+                    `
+                    : `
+                      <button type="button" class="btn btn-sm btn-ghost" data-row-soft-delete="${item.id}" title="移入回收站">${ICONS.trash}删除</button>
+                    `
+                }
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    const start = total === 0 ? 0 : offset + 1;
+    const end = Math.min(offset + items.length, total);
+    const currentPage = Math.floor(offset / Math.max(1, limit)) + 1;
+    const totalPages = Math.max(1, Math.ceil(total / Math.max(1, limit)));
+    const hasPrev = offset > 0;
+    const hasNext = offset + limit < total;
+
+    this.tableEl.innerHTML = `
+      <div class="table-scroll" style="${vm.listLoading ? 'opacity:0.65;' : ''}">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th class="col-check">
+                <input type="checkbox" data-check-all ${allChecked ? 'checked' : ''} aria-label="全选本页" />
+              </th>
+              <th class="col-pin" title="置顶">置顶</th>
+              <th>标题 / 主题</th>
+              <th>项目 / 类型</th>
+              <th>存入时间</th>
+              <th>召回次数</th>
+              <th class="col-actions">操作</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+      <div class="pagination">
+        <span>第 ${formatNumber(start)}–${formatNumber(end)} 条 / 共 ${formatNumber(total)} 条</span>
+        <div class="pagination-controls">
+          <button type="button" class="btn btn-sm" data-page-prev ${hasPrev ? '' : 'disabled'}>上一页</button>
+          <span class="muted">第 ${currentPage} / ${totalPages} 页</span>
+          <button type="button" class="btn btn-sm" data-page-next ${hasNext ? '' : 'disabled'}>下一页</button>
+        </div>
+      </div>
+    `;
+
+    const checkAll = this.tableEl.querySelector<HTMLInputElement>('[data-check-all]');
+    if (checkAll) {
+      checkAll.indeterminate = someChecked;
+      checkAll.addEventListener('change', () => {
+        this.callbacks.onToggleSelectAll(pageIds, checkAll.checked);
+      });
+    }
+
+    const itemById = new Map(items.map((it) => [it.id, it]));
+
+    this.tableEl.querySelectorAll<HTMLInputElement>('[data-row-check]').forEach((cb) => {
+      cb.addEventListener('click', (e) => e.stopPropagation());
+      cb.addEventListener('change', () => {
+        this.callbacks.onToggleSelect(Number(cb.dataset.rowCheck), cb.checked);
+      });
+    });
+
+    this.tableEl.querySelectorAll<HTMLButtonElement>('[data-row-pin]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const item = itemById.get(Number(btn.dataset.rowPin));
+        if (item) this.callbacks.onTogglePin(item);
+      });
+    });
+
+    this.tableEl.querySelectorAll<HTMLButtonElement>('[data-row-soft-delete]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const item = itemById.get(Number(btn.dataset.rowSoftDelete));
+        if (item) this.callbacks.onSoftDelete([item]);
+      });
+    });
+
+    this.tableEl.querySelectorAll<HTMLButtonElement>('[data-row-restore]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.callbacks.onRestore([Number(btn.dataset.rowRestore)]);
+      });
+    });
+
+    this.tableEl.querySelectorAll<HTMLButtonElement>('[data-row-hard-delete]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const item = itemById.get(Number(btn.dataset.rowHardDelete));
+        if (item) this.callbacks.onHardDelete([item]);
+      });
+    });
+
+    this.tableEl.querySelectorAll<HTMLTableRowElement>('tr[data-row-id]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        this.callbacks.onOpenMemoryDetail(Number(tr.dataset.rowId));
+      });
+    });
+
+    this.tableEl.querySelector('[data-page-prev]')?.addEventListener('click', () => {
+      if (hasPrev) this.callbacks.onPageChange(Math.max(0, offset - limit));
+    });
+    this.tableEl.querySelector('[data-page-next]')?.addEventListener('click', () => {
+      if (hasNext) this.callbacks.onPageChange(offset + limit);
+    });
+  }
+}

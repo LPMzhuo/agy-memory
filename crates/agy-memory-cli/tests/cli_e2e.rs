@@ -621,3 +621,286 @@ fn consolidate_errors_are_json() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["error"].is_string());
 }
+
+#[test]
+fn config_persistence_dynamic_models_and_session_summary_counting_e2e() {
+    let env = Env::new();
+    let repo = env.repo.to_str().unwrap();
+    let repo_id = env.repo_id();
+
+    fs::create_dir_all(env.memory_root().join("global")).unwrap();
+    fs::create_dir_all(env.memory_root().join("projects").join(&repo_id)).unwrap();
+    fs::write(env.memory_root().join("global/memory_summary.md"), "v1\n- Global rule\n").unwrap();
+    fs::write(env.memory_root().join("projects").join(&repo_id).join("memory_summary.md"), "v1\n- Project rule\n").unwrap();
+    fs::write(
+        env.memory_root().join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "auto_consolidate": {
+                "enabled": true,
+                "model": "Gemini Hydrogen (Low)",
+                "min_sessions": 2,
+                "max_hours": 12
+            },
+            "manual_consolidate": {
+                "model": "Gemini Neon (Medium)"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    env.transcript("c0", &[user("cur")], Duration::from_secs(3600));
+    env.transcript("c1", &[user("one")], Duration::from_secs(3600));
+    env.transcript("c2", &[user("two")], Duration::from_secs(3600));
+    env.index(&[("c0", repo, ""), ("c1", repo, ""), ("c2", repo, "")]);
+
+    // SessionStart emits custom auto_model from config.json and increments both summary usage counters.
+    let ss = env.json(&["hook", "session-start"], Some(&json!({"cwd": repo, "conversationId": "c0"}).to_string()));
+    let msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(msg.contains("Model: Gemini Hydrogen (Low)"), "{msg}");
+    assert!(msg.contains("backlog >= 2"), "{msg}");
+
+    let conn = Connection::open(env.memory_root().join("state.db")).unwrap();
+    let g_count: i64 = conn
+        .query_row("SELECT usage_count FROM memory_usage WHERE item_key = 'file:global/memory_summary.md'", [], |r| r.get(0))
+        .unwrap();
+    let p_count: i64 = conn
+        .query_row(
+            "SELECT usage_count FROM memory_usage WHERE item_key = ?1",
+            [format!("file:projects/{repo_id}/memory_summary.md")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(g_count, 1);
+    assert_eq!(p_count, 1);
+
+    // consolidate prepare emits models from config.json.
+    let prep = env.json(&["consolidate", "prepare", "--cwd", repo, "--current-conversation", "c0"], None);
+    assert_eq!(prep["models"]["manual"], json!("Gemini Neon (Medium)"));
+    assert_eq!(prep["models"]["auto"], json!("Gemini Hydrogen (Low)"));
+
+    // Env overrides beat config.json in status and prepare.
+    let st = env.json_with_env(
+        &["status", "--cwd", repo, "--json"],
+        None,
+        &[
+            ("AGY_MEMORY_AUTO_MODEL", "flash_lite"),
+            ("AGY_MEMORY_MANUAL_MODEL", "pro"),
+        ],
+    );
+    assert_eq!(st["models"]["auto"], json!("flash_lite"));
+    assert_eq!(st["models"]["manual"], json!("pro"));
+}
+
+#[test]
+fn mcp_ui_stdio_jsonrpc_full_e2e() {
+    let env = Env::new();
+    let repo_id = env.repo_id();
+
+    // Seed Engram DB (using real `engram` CLI if present so real triggers & `engram search` are exercised).
+    if let Some(bin) = &env.engram_bin {
+        for (title, content, mem_type, project, topic) in [
+            ("ADR UniqueAlpha", "RingBuffer architectural decision details", "decision", "demo-repo", "adr/ring"),
+            ("Bugfix Beta", "Fixed CUDA stream stall", "bugfix", "demo-repo", "fix/cuda"),
+            ("Consolidated Rollout", "Rolled up session content", "summary", "global", "consolidated/global/2026-12-23-ui-test-rollout-abcd"),
+        ] {
+            let out = Command::new(bin)
+                .args(["save", title, content, "--type", mem_type, "--project", project, "--topic", topic])
+                .env("ENGRAM_DATA_DIR", &env.engram_dir)
+                .env("ENGRAM_NO_UPDATE_CHECK", "1")
+                .env("HOME", &env.home)
+                .current_dir(&env.repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    } else {
+        let conn = Connection::open(env.engram_dir.join("engram.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                project TEXT, scope TEXT DEFAULT 'project', topic_key TEXT, pinned INTEGER DEFAULT 0,
+                revision_count INTEGER DEFAULT 1, duplicate_count INTEGER DEFAULT 1,
+                created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')), deleted_at TEXT);
+             INSERT INTO observations (type, title, content, project, scope, topic_key) VALUES
+              ('decision', 'ADR UniqueAlpha', 'RingBuffer architectural decision details', 'demo-repo', 'project', 'adr/ring'),
+              ('bugfix', 'Bugfix Beta', 'Fixed CUDA stream stall', 'demo-repo', 'project', 'fix/cuda'),
+              ('summary', 'Consolidated Rollout', 'Rolled up session content', 'global', 'personal', 'consolidated/global/2026-12-23-ui-test-rollout-abcd');",
+        )
+        .unwrap();
+    }
+
+    // Seed handbook git repo.
+    let global_dir = env.memory_root().join("global");
+    fs::create_dir_all(global_dir.join("rollout_summaries")).unwrap();
+    fs::create_dir_all(env.memory_root().join("projects").join(&repo_id).join("rollout_summaries")).unwrap();
+    fs::write(global_dir.join("memory_summary.md"), "v1\n- Always reply in Chinese\n").unwrap();
+    fs::write(global_dir.join("MEMORY.md"), "# Global Handbook\n- Pref 1\n").unwrap();
+    let rollout_rel = "global/rollout_summaries/2026-12-23_ui_test_rollout-abcd.md";
+    fs::write(env.memory_root().join(rollout_rel), "thread_id: t1\nupdated_at: 2026-12-23T09:00:00Z\n\nRollout details\n").unwrap();
+    fs::write(env.memory_root().join(".gitignore"), "state.db*\n.staging/\nphase2_workspace_diff.md\nconfig.json\nconfig.json.tmp\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "agy-memory"][..],
+        &["config", "user.email", "agy-memory@local"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "seed initial handbooks"][..],
+    ] {
+        assert!(Command::new("git").arg("-C").arg(env.memory_root()).args(args).status().unwrap().success());
+    }
+    let initial_sha = String::from_utf8_lossy(
+        &Command::new("git").arg("-C").arg(env.memory_root()).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Helper to send a batch of JSON-RPC requests to `agy-memory mcp-ui`.
+    let rpc_batch = |requests: &[Value], extra_env: &[(&str, &str)]| -> Vec<Value> {
+        let mut stdin_buf = String::new();
+        for req in requests {
+            stdin_buf.push_str(&serde_json::to_string(req).unwrap());
+            stdin_buf.push('\n');
+        }
+        let out = env.run_with_env(&["mcp-ui"], Some(&stdin_buf), extra_env);
+        assert!(out.status.success(), "mcp-ui stderr={}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad jsonrpc line {l:?}: {e}")))
+            .collect()
+    };
+
+    // 1. Handshake, resource, tools/list, and read-only calls.
+    let resps = rpc_batch(
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"resources/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agy-memory/app.html"}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"open_memory_dashboard","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ui_list_memories","arguments":{"query":"UniqueAlpha","important_only":true}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ui_get_handbooks","arguments":{"scope":"global"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ui_get_rollout_detail","arguments":{"rel_path":"../etc/passwd"}}}),
+        ],
+        &[],
+    );
+    assert_eq!(resps.len(), 8, "notification must produce no reply");
+    assert!(resps[0]["result"]["capabilities"]["tools"].is_object());
+    assert!(resps[0]["result"]["capabilities"]["resources"].is_object());
+    assert_eq!(resps[1]["result"]["resources"][0]["mimeType"], "text/html;profile=mcp-app");
+    assert_eq!(resps[2]["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
+    assert!(!resps[2]["result"]["contents"][0]["text"].as_str().unwrap().is_empty());
+
+    let tools = resps[3]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+    let open_tool = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
+    assert_eq!(open_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"], json!([{"type":"global","title":"记忆"}]));
+
+    let ov = &resps[4]["result"]["structuredContent"]["overview"];
+    assert_eq!(ov["active_memories"], 3);
+    assert!(serde_json::to_string(&resps[4]).unwrap().len() < 50_000);
+
+    let list_sc = &resps[5]["result"]["structuredContent"];
+    assert_eq!(list_sc["total"], 1);
+    let adr_id = list_sc["items"][0]["id"].as_i64().unwrap();
+    assert_eq!(list_sc["items"][0]["is_important"], true);
+
+    assert_eq!(resps[6]["result"]["structuredContent"]["rollouts"].as_array().unwrap().len(), 1);
+    assert_eq!(resps[7]["result"]["isError"], true, "path traversal must be rejected");
+
+    // 2. Mutation lifecycle: detail -> pin -> unforced soft_delete blocked -> force soft_delete -> recycle bin -> restore -> hard_delete.
+    let mut_resps = rpc_batch(
+        &[
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ui_get_memory_detail","arguments":{"id":adr_id}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"pin","ids":[adr_id]}}}),
+            json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"soft_delete","ids":[adr_id]}}}),
+            json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"soft_delete","ids":[adr_id],"force_pinned":true}}}),
+            json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ui_list_memories","arguments":{"deleted_only":true}}}),
+        ],
+        &[],
+    );
+    assert!(mut_resps[0]["result"]["structuredContent"]["content"].as_str().unwrap().contains("RingBuffer"));
+    assert_eq!(mut_resps[1]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(mut_resps[2]["result"]["structuredContent"]["ok"], false);
+    assert_eq!(mut_resps[2]["result"]["structuredContent"]["pinned_blocked_ids"], json!([adr_id]));
+    assert_eq!(mut_resps[3]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(mut_resps[4]["result"]["structuredContent"]["total"], 1);
+
+    if let Some(bin) = &env.engram_bin {
+        let search_out = Command::new(bin)
+            .args(["search", "UniqueAlpha", "--project", "demo-repo"])
+            .env("ENGRAM_DATA_DIR", &env.engram_dir)
+            .env("ENGRAM_NO_UPDATE_CHECK", "1")
+            .env("HOME", &env.home)
+            .current_dir(&env.repo)
+            .output()
+            .unwrap();
+        let search_txt = String::from_utf8_lossy(&search_out.stdout);
+        assert!(!search_txt.contains("ADR UniqueAlpha"), "soft-deleted item must disappear from engram search: {search_txt}");
+    }
+
+    let mut_resps2 = rpc_batch(
+        &[
+            json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"restore","ids":[adr_id]}}}),
+            json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"ui_mutate_memory","arguments":{"action":"hard_delete","ids":[adr_id],"force_pinned":true}}}),
+        ],
+        &[],
+    );
+    assert_eq!(mut_resps2[0]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(mut_resps2[1]["result"]["structuredContent"]["ok"], true);
+
+    if let Some(bin) = &env.engram_bin {
+        let search_out = Command::new(bin)
+            .args(["search", "Bugfix", "--project", "demo-repo"])
+            .env("ENGRAM_DATA_DIR", &env.engram_dir)
+            .env("ENGRAM_NO_UPDATE_CHECK", "1")
+            .env("HOME", &env.home)
+            .current_dir(&env.repo)
+            .output()
+            .unwrap();
+        assert!(search_out.status.success(), "engram search must succeed after hard_delete");
+        let txt = String::from_utf8_lossy(&search_out.stdout);
+        assert!(txt.contains("Bugfix Beta"), "expected Bugfix Beta in engram search output: {txt}");
+        let gone_out = Command::new(bin)
+            .args(["search", "UniqueAlpha", "--project", "demo-repo"])
+            .env("ENGRAM_DATA_DIR", &env.engram_dir)
+            .env("ENGRAM_NO_UPDATE_CHECK", "1")
+            .env("HOME", &env.home)
+            .current_dir(&env.repo)
+            .output()
+            .unwrap();
+        assert!(gone_out.status.success());
+        assert!(!String::from_utf8_lossy(&gone_out.stdout).contains("ADR UniqueAlpha"));
+    }
+
+    // 3. Handbook delete_rollout (+ paired Engram soft-delete) -> revert_to_commit forward commit -> config save & env override.
+    let hb_resps = rpc_batch(
+        &[
+            json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"ui_mutate_handbook","arguments":{"action":"delete_rollout","rel_path":"global/memory_summary.md"}}}),
+            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"ui_mutate_handbook","arguments":{"action":"delete_rollout","rel_path":rollout_rel,"also_soft_delete_engram":true}}}),
+            json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"ui_mutate_handbook","arguments":{"action":"revert_to_commit","commit_sha":initial_sha}}}),
+            json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"ui_save_config","arguments":{"config":{"auto_consolidate":{"enabled":false,"model":"Gemini Hydrogen (High)","min_sessions":8,"max_hours":48},"manual_consolidate":{"model":"Gemini Neon (High)"}}}}}),
+        ],
+        &[("AGY_MEMORY_AUTO_MODEL", "pro")],
+    );
+    assert_eq!(hb_resps[0]["result"]["isError"], true, "deleting memory_summary.md must fail");
+    assert_eq!(hb_resps[1]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(hb_resps[1]["result"]["structuredContent"]["engram_soft_deleted"], 1);
+    assert_eq!(hb_resps[2]["result"]["structuredContent"]["ok"], true);
+    assert!(env.memory_root().join(rollout_rel).is_file(), "revert_to_commit must restore deleted rollout");
+    let commit_count: usize = String::from_utf8_lossy(
+        &Command::new("git").arg("-C").arg(env.memory_root()).args(["rev-list", "--count", "HEAD"]).output().unwrap().stdout,
+    )
+    .trim()
+    .parse()
+    .unwrap();
+    assert_eq!(commit_count, 3, "initial + delete + forward revert = 3 commits");
+
+    let cfg_sc = &hb_resps[3]["result"]["structuredContent"];
+    assert_eq!(cfg_sc["saved"], true);
+    assert_eq!(cfg_sc["config"]["auto_consolidate"]["model"], "Gemini Hydrogen (High)");
+    assert_eq!(cfg_sc["effective"]["auto_consolidate"]["model"], "pro");
+    assert_eq!(cfg_sc["env_overrides"]["auto_consolidate.model"]["env_var"], "AGY_MEMORY_AUTO_MODEL");
+    assert!(env.memory_root().join("config.json").is_file());
+}

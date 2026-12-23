@@ -1,0 +1,655 @@
+//! MCP stdio JSON-RPC 2.0 App Server (`agy-memory mcp-ui`).
+//!
+//! Serves the single-file MCP App resource (`ui://agy-memory/app.html`),
+//! registers the left-sidebar `global` entrypoint `open_memory_dashboard`
+//! ("记忆"), and exposes all 9 app-only (`visibility: ["app"]`) tools.
+//!
+//! Protocol notes:
+//! - Standard MCP stdio uses newline-delimited JSON on stdin/stdout.
+//! - Content-Length header framing is also accepted gracefully and replied to in kind.
+//! - All diagnostics go strictly to stderr so stdout carries only JSON-RPC frames.
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use crate::config::{ConfigData, Ctx, ENV_UI_HTML};
+use crate::ui_backend::{
+    self, ListMemoriesParams, MutateHandbookParams, MutateMemoryParams,
+};
+
+pub const UI_RESOURCE_URI: &str = "ui://agy-memory/app.html";
+pub const UI_RESOURCE_MIME: &str = "text/html;profile=mcp-app";
+pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const SERVER_NAME: &str = "agy-memory-ui";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Embedded single-file HTML built from `ui/` via Vite + `vite-plugin-singlefile`.
+const EMBEDDED_UI_HTML: &str = include_str!("../../../ui/dist/index.html");
+
+/// Load the UI HTML from `AGY_MEMORY_UI_HTML` (dev hot-reload) if set and readable,
+/// otherwise return the embedded single-file bundle.
+pub fn load_ui_html() -> String {
+    if let Ok(path) = std::env::var(ENV_UI_HTML) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            match fs::read_to_string(PathBuf::from(trimmed)) {
+                Ok(html) => return html,
+                Err(err) => {
+                    eprintln!("agy-memory mcp-ui: failed to read {ENV_UI_HTML}={trimmed:?}: {err}; using embedded HTML");
+                }
+            }
+        }
+    }
+    EMBEDDED_UI_HTML.to_string()
+}
+
+fn app_only_meta() -> Value {
+    json!({
+        "ui": {
+            "visibility": ["app"]
+        }
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "open_memory_dashboard",
+            "title": "记忆",
+            "description": "打开 Antigravity 记忆管理中心全页视图（记忆总览、双层手册、配置）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "_meta": {
+                "ui": { "resourceUri": UI_RESOURCE_URI },
+                "com.google.antigravity/ui": {
+                    "entrypoints": [
+                        { "type": "global", "title": "记忆" }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "ui_get_overview",
+            "description": "Fetch overview KPIs, project/type breakdown, top recalled items, summary budgets, and consolidation backlog.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_list_memories",
+            "description": "Query and paginate Engram memories joined with recall heat from state.db.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "project": { "type": "string" },
+                    "mem_type": { "type": "string" },
+                    "important_only": { "type": "boolean" },
+                    "deleted_only": { "type": "boolean" },
+                    "sort_by": { "type": "string", "enum": ["usage", "created", "updated"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "offset": { "type": "integer", "minimum": 0 }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_get_memory_detail",
+            "description": "Fetch full content, metadata, recall usage, and paired rollout path for one Engram observation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "integer" }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_mutate_memory",
+            "description": "Pin, unpin, soft-delete, restore, or hard-delete Engram observations with pinned delete protection.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action", "ids"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["pin", "unpin", "soft_delete", "batch_soft_delete", "restore", "hard_delete"]
+                    },
+                    "ids": {
+                        "type": "array",
+                        "items": { "type": "integer" }
+                    },
+                    "force_pinned": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_get_handbooks",
+            "description": "List available handbook scopes and load memory_summary.md, MEMORY.md, rollout_summaries, and git history.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_get_rollout_detail",
+            "description": "Read a specific Markdown rollout summary inside ~/.agy-memory/ with strict path validation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["rel_path"],
+                "properties": {
+                    "rel_path": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_mutate_handbook",
+            "description": "Delete a rollout summary file (with optional paired Engram soft-delete) or safely forward-revert handbooks to a git commit.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["delete_rollout", "revert_to_commit"] },
+                    "rel_path": { "type": "string" },
+                    "also_soft_delete_engram": { "type": "boolean" },
+                    "commit_sha": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_get_config",
+            "description": "Load persisted config.json, effective values after env overrides, env_overrides map, and model presets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_save_config",
+            "description": "Validate and atomically persist ~/.agy-memory/config.json.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["config"],
+                "properties": {
+                    "config": {
+                        "type": "object",
+                        "properties": {
+                            "auto_consolidate": {
+                                "type": "object",
+                                "properties": {
+                                    "enabled": { "type": "boolean" },
+                                    "model": { "type": "string" },
+                                    "min_sessions": { "type": "integer", "minimum": 1 },
+                                    "max_hours": { "type": "integer", "minimum": 0 }
+                                }
+                            },
+                            "manual_consolidate": {
+                                "type": "object",
+                                "properties": {
+                                    "model": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        }
+    ])
+}
+
+fn ok_response(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn err_response(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        },
+    })
+}
+
+fn tool_ok(summary: impl Into<String>, structured: Value) -> Value {
+    json!({
+        "content": [
+            { "type": "text", "text": summary.into() }
+        ],
+        "structuredContent": structured,
+    })
+}
+
+fn tool_err(message: impl Into<String>) -> Value {
+    let msg = message.into();
+    json!({
+        "isError": true,
+        "content": [
+            { "type": "text", "text": msg }
+        ],
+    })
+}
+
+fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64, String)> {
+    // Refresh timestamp on every request in a long-running stdio server.
+    let mut live_ctx = ctx.clone();
+    live_ctx.now = chrono::Utc::now();
+
+    match name {
+        "open_memory_dashboard" => match ui_backend::get_overview(&live_ctx) {
+            Ok(overview) => {
+                let text = format!(
+                    "已打开记忆管理面板（当前 {} 条有效记忆，{} 条回收站，累计精确召回 {} 次）。",
+                    overview.active_memories, overview.deleted_memories, overview.total_exact_recalls
+                );
+                Ok(tool_ok(text, json!({ "overview": overview })))
+            }
+            Err(err) => Ok(tool_err(format!("{err:#}"))),
+        },
+        "ui_get_overview" => match ui_backend::get_overview(&live_ctx) {
+            Ok(overview) => {
+                let text = format!(
+                    "有效记忆 {} 条，回收站 {} 条，精确召回 {} 次。",
+                    overview.active_memories, overview.deleted_memories, overview.total_exact_recalls
+                );
+                Ok(tool_ok(text, serde_json::to_value(overview).unwrap_or_else(|_| json!({}))))
+            }
+            Err(err) => Ok(tool_err(format!("{err:#}"))),
+        },
+        "ui_list_memories" => {
+            let params: ListMemoriesParams = match serde_json::from_value(args) {
+                Ok(p) => p,
+                Err(err) => return Ok(tool_err(format!("invalid ui_list_memories params: {err}"))),
+            };
+            match ui_backend::list_memories(&live_ctx, &params) {
+                Ok(resp) => {
+                    let text = format!("返回 {}/{} 条记忆。", resp.items.len(), resp.total);
+                    Ok(tool_ok(text, serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+                }
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_get_memory_detail" => {
+            let Some(id) = args.get("id").and_then(Value::as_i64) else {
+                return Ok(tool_err("ui_get_memory_detail requires integer `id`"));
+            };
+            match ui_backend::get_memory_detail(&live_ctx, id) {
+                Ok(resp) => {
+                    let text = format!("记忆 #{}: {}", resp.id, resp.title);
+                    Ok(tool_ok(text, serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+                }
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_mutate_memory" => {
+            let params: MutateMemoryParams = match serde_json::from_value(args) {
+                Ok(p) => p,
+                Err(err) => return Ok(tool_err(format!("invalid ui_mutate_memory params: {err}"))),
+            };
+            match ui_backend::mutate_memory(&live_ctx, &params) {
+                Ok(resp) => {
+                    let text = resp
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| format!("{} affected={}", resp.action, resp.affected));
+                    Ok(tool_ok(text, serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+                }
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_get_handbooks" => {
+            let scope = args.get("scope").and_then(Value::as_str);
+            match ui_backend::get_handbooks(&live_ctx, scope) {
+                Ok(resp) => {
+                    let text = format!(
+                        "已加载 {} 手册（{} 个 rollout 摘要，{} 条 Git 记录）。",
+                        resp.selected_scope,
+                        resp.rollouts.len(),
+                        resp.commits.len()
+                    );
+                    Ok(tool_ok(text, serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+                }
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_get_rollout_detail" => {
+            let Some(rel_path) = args.get("rel_path").and_then(Value::as_str) else {
+                return Ok(tool_err("ui_get_rollout_detail requires string `rel_path`"));
+            };
+            match ui_backend::get_rollout_detail(&live_ctx, rel_path) {
+                Ok(resp) => {
+                    let text = format!("已读取 {}", resp.rel_path);
+                    Ok(tool_ok(text, serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+                }
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_mutate_handbook" => {
+            let params: MutateHandbookParams = match serde_json::from_value(args) {
+                Ok(p) => p,
+                Err(err) => return Ok(tool_err(format!("invalid ui_mutate_handbook params: {err}"))),
+            };
+            match ui_backend::mutate_handbook(&live_ctx, &params) {
+                Ok(resp) => {
+                    let text = resp.message.clone();
+                    Ok(tool_ok(text, serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
+                }
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_get_config" => {
+            let state = ui_backend::get_config(&live_ctx);
+            let text = format!(
+                "当前配置：auto={}, manual={}",
+                state.effective.auto_consolidate.model, state.effective.manual_consolidate.model
+            );
+            Ok(tool_ok(text, serde_json::to_value(state).unwrap_or_else(|_| json!({}))))
+        }
+        "ui_save_config" => {
+            let Some(cfg_val) = args.get("config").cloned() else {
+                return Ok(tool_err("ui_save_config requires `config` object"));
+            };
+            let cfg: ConfigData = match serde_json::from_value(cfg_val) {
+                Ok(c) => c,
+                Err(err) => return Ok(tool_err(format!("invalid config payload: {err}"))),
+            };
+            match ui_backend::save_config(&live_ctx, &cfg) {
+                Ok(structured) => Ok(tool_ok("配置已保存并立即生效。", structured)),
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        unknown => Err((-32602, format!("unknown tool: {unknown}"))),
+    }
+}
+
+/// Handle a single JSON-RPC 2.0 message; returns `None` for notifications.
+pub fn handle_jsonrpc_message(ctx: &Ctx, msg: &Value) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str);
+    // JSON-RPC notification (no `id` field): do not reply.
+    let id = msg.get("id")?.clone();
+
+    let Some(method) = method else {
+        return Some(err_response(id, -32600, "Invalid Request: missing method"));
+    };
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "initialize" => {
+            let version = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            Some(ok_response(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {}
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION
+                    }
+                }),
+            ))
+        }
+        "ping" => Some(ok_response(id, json!({}))),
+        "resources/list" => Some(ok_response(
+            id,
+            json!({
+                "resources": [
+                    {
+                        "uri": UI_RESOURCE_URI,
+                        "name": "记忆管理面板",
+                        "description": "Antigravity 双层记忆总览、手册管理与整理模型配置界面",
+                        "mimeType": UI_RESOURCE_MIME,
+                        "_meta": {
+                            "ui": { "prefersBorder": false }
+                        }
+                    }
+                ]
+            }),
+        )),
+        "resources/templates/list" => Some(ok_response(id, json!({ "resourceTemplates": [] }))),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            if uri != UI_RESOURCE_URI {
+                return Some(err_response(id, -32002, format!("Resource not found: {uri}")));
+            }
+            let html = load_ui_html();
+            Some(ok_response(
+                id,
+                json!({
+                    "contents": [
+                        {
+                            "uri": UI_RESOURCE_URI,
+                            "mimeType": UI_RESOURCE_MIME,
+                            "text": html,
+                            "_meta": {
+                                "ui": { "prefersBorder": false }
+                            }
+                        }
+                    ]
+                }),
+            ))
+        }
+        "tools/list" => Some(ok_response(id, json!({ "tools": tool_definitions() }))),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(err_response(id, -32602, "Invalid params: missing tool name"));
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match dispatch_tool_call(ctx, name, args) {
+                Ok(result) => Some(ok_response(id, result)),
+                Err((code, message)) => Some(err_response(id, code, message)),
+            }
+        }
+        other => Some(err_response(id, -32601, format!("Method not found: {other}"))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    NewlineJson,
+    ContentLength,
+}
+
+fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(Framing, String)>> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.to_ascii_lowercase().starts_with("content-length:") {
+            let len_str = trimmed.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+            let content_len: usize = len_str.parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("invalid Content-Length: {len_str:?}"))
+            })?;
+            // Consume remaining headers until blank line.
+            loop {
+                line.clear();
+                let h = reader.read_line(&mut line)?;
+                if h == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut buf = vec![0u8; content_len];
+            reader.read_exact(&mut buf)?;
+            let body = String::from_utf8(buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(Some((Framing::ContentLength, body)));
+        }
+        return Ok(Some((Framing::NewlineJson, trimmed.to_string())));
+    }
+}
+
+fn write_frame<W: Write>(writer: &mut W, framing: Framing, payload: &Value) -> io::Result<()> {
+    let serialized = serde_json::to_string(payload)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    match framing {
+        Framing::NewlineJson => {
+            writer.write_all(serialized.as_bytes())?;
+            writer.write_all(b"\n")?;
+        }
+        Framing::ContentLength => {
+            write!(writer, "Content-Length: {}\r\n\r\n", serialized.len())?;
+            writer.write_all(serialized.as_bytes())?;
+        }
+    }
+    writer.flush()
+}
+
+/// Run the MCP stdio loop against arbitrary reader/writer streams (used by tests & main).
+pub fn serve_io<R: Read, W: Write>(ctx: &Ctx, input: R, mut output: W) -> Result<()> {
+    let mut reader = BufReader::new(input);
+    while let Some((framing, raw)) = read_next_frame(&mut reader)? {
+        let parsed: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                let resp = err_response(Value::Null, -32700, format!("Parse error: {err}"));
+                write_frame(&mut output, framing, &resp)?;
+                continue;
+            }
+        };
+        if let Some(resp) = handle_jsonrpc_message(ctx, &parsed) {
+            write_frame(&mut output, framing, &resp)?;
+        }
+    }
+    Ok(())
+}
+
+/// Entrypoint for `agy-memory mcp-ui`.
+pub fn run_stdio_server(ctx: &Ctx) -> Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    serve_io(ctx, stdin.lock(), stdout.lock())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn mcp_protocol_initialize_resources_and_tools_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+
+        let init = handle_jsonrpc_message(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        )
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        assert!(init["result"]["capabilities"]["tools"].is_object());
+        assert!(init["result"]["capabilities"]["resources"].is_object());
+        assert_eq!(init["result"]["serverInfo"]["name"], SERVER_NAME);
+
+        // Notification yields no response.
+        assert!(handle_jsonrpc_message(&ctx, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+
+        // Ping.
+        let ping = handle_jsonrpc_message(&ctx, &json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        // Resources list & read.
+        let rlist = handle_jsonrpc_message(&ctx, &json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})).unwrap();
+        let resources = rlist["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], UI_RESOURCE_URI);
+        assert_eq!(resources[0]["mimeType"], UI_RESOURCE_MIME);
+        assert_eq!(resources[0]["_meta"]["ui"]["prefersBorder"], false);
+
+        let rread = handle_jsonrpc_message(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": UI_RESOURCE_URI}}),
+        )
+        .unwrap();
+        let content = &rread["result"]["contents"][0];
+        assert_eq!(content["mimeType"], UI_RESOURCE_MIME);
+        assert!(!content["text"].as_str().unwrap().is_empty());
+
+        // Tools list: open_memory_dashboard + 9 app-only ui_* tools.
+        let tlist = handle_jsonrpc_message(&ctx, &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})).unwrap();
+        let tools = tlist["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 10);
+
+        let open = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
+        assert_eq!(open["_meta"]["ui"]["resourceUri"], UI_RESOURCE_URI);
+        assert_eq!(
+            open["_meta"]["com.google.antigravity/ui"]["entrypoints"],
+            json!([{"type": "global", "title": "记忆"}])
+        );
+
+        let app_tools: Vec<&Value> = tools.iter().filter(|t| t["name"].as_str().unwrap().starts_with("ui_")).collect();
+        assert_eq!(app_tools.len(), 9);
+        for t in app_tools {
+            assert_eq!(t["_meta"]["ui"]["visibility"], json!(["app"]), "{}", t["name"]);
+        }
+    }
+
+    #[test]
+    fn stdio_handles_newline_and_content_length_framing() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+
+        let nl_in = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+        let mut nl_out = Vec::new();
+        serve_io(&ctx, nl_in.as_bytes(), &mut nl_out).unwrap();
+        let out_str = String::from_utf8(nl_out).unwrap();
+        assert_eq!(out_str.lines().count(), 1);
+        let parsed: Value = serde_json::from_str(out_str.trim()).unwrap();
+        assert_eq!(parsed["id"], 1);
+        assert_eq!(parsed["result"], json!({}));
+
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let cl_in = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        let mut cl_out = Vec::new();
+        serve_io(&ctx, cl_in.as_bytes(), &mut cl_out).unwrap();
+        let cl_str = String::from_utf8(cl_out).unwrap();
+        assert!(cl_str.starts_with("Content-Length:"));
+        let (_, json_part) = cl_str.split_once("\r\n\r\n").unwrap();
+        let cl_parsed: Value = serde_json::from_str(json_part).unwrap();
+        assert_eq!(cl_parsed["id"], 7);
+    }
+}

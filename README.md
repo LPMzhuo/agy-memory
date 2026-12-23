@@ -18,12 +18,20 @@ Zero-daemon, 100% local dual-layer persistent memory plugin for Antigravity, com
      - `projects/<repo_id>/{memory_summary.md, MEMORY.md, rollout_summaries/}` (`memory_summary.md` capped at `<= 1500` tokens / `~5200` chars)
      - `state.db` (SQLite tracking session watermarks, `memory_usage` read heat, `consolidation_runs`, and `meta` auto-trigger cooldowns)
    - **Lifecycle Hooks (`hooks.json`)**:
-     - `SessionStart` (5s timeout): injects global + current project `memory_summary.md` inside `<agy-memory-context>` and evaluates Plan B automatic threshold-triggered consolidation (emitting `<auto-consolidate-due>` when thresholds, anti-recursion, in-flight, and cooldown checks pass).
+     - `SessionStart` (5s timeout): injects global + current project `memory_summary.md` inside `<agy-memory-context>`, increments summary injection counters in `state.db`, and evaluates Plan B automatic threshold-triggered consolidation (emitting `<auto-consolidate-due>` with the effective `Model` when thresholds, anti-recursion, in-flight, and cooldown checks pass).
      - `PreToolUse` (3s timeout): returns `{"decision": "allow"}` for read-only Engram MCP tools (`mem_search`, `mem_context`, `mem_timeline`, `mem_get_observation`, `mem_stats`, ...) and `{}` for everything else, so writes and deletes keep normal permission checks.
      - `PostToolUse` (3s timeout): silently tracks reads of `~/.agy-memory/` handbooks and Engram observations in `state.db` without polluting replies with `<citation_entries>` XML.
    - **Manual (`/consolidate-memory`) & Automatic Background Consolidation**:
-     - **Manual**: run `/consolidate-memory` on demand using `Gemini Helium (Medium)` subagents for Phase 1 extraction (with a No-op gate) and serialized Phase 2 consolidation, returning a full report.
-     - **Automatic (Plan B)**: when `SessionStart` emits `<auto-consolidate-due>`, the main agent launches one non-blocking background `Memory Consolidator` subagent (`Gemini Helium (Low)`) in parallel with answering the user; it runs `prepare -> Phase 1 -> apply-phase1 -> Phase 2 -> finalize` directly inside itself (prioritizing reusable cross-project lessons in `global/`), redacts secrets twice, upserts curated summaries to Engram by `topic_key`, and commits `~/.agy-memory/`.
+     - **Manual**: run `/consolidate-memory` on demand using the configured manual model (default `Gemini Helium (Medium)`) for Phase 1 extraction (with a No-op gate) and serialized Phase 2 consolidation, returning a full report.
+     - **Automatic (Plan B)**: when `SessionStart` emits `<auto-consolidate-due>`, the main agent launches one non-blocking background `Memory Consolidator` subagent using the configured auto model (default `Gemini Helium (Low)`) in parallel with answering the user; it runs `prepare -> Phase 1 -> apply-phase1 -> Phase 2 -> finalize` directly inside itself (prioritizing reusable cross-project lessons in `global/`), redacts secrets twice, upserts curated summaries to Engram by `topic_key`, and commits `~/.agy-memory/`.
+
+3. **Native Left-Sidebar Memory Dashboard (`agy-memory mcp-ui`)**:
+   - Registers a second stdio MCP server (`memory-ui`) in `mcp_config.json` exposing a single Antigravity MCP App `global` entrypoint titled **「记忆」** (full-page view in the left sidebar; no side-pane `aux_pane` clutter, no resident HTTP daemon, natively compatible with SSH remote sessions).
+   - Serves a zero-CDN single-file HTML bundle embedded directly in `/usr/local/bin/agy-memory` (`ui/dist/index.html`, overrideable via `AGY_MEMORY_UI_HTML` during UI development).
+   - All dashboard data reads and mutations run through `visibility: ["app"]` tools (invisible to the model, zero conversation token overhead):
+     - **记忆总览**: KPI overview, recall counts & creation timestamps, search/filter/sort, pinning with delete guard, soft-delete recycle bin, restore, and FTS5-safe hard delete.
+     - **双层手册**: Browse `global` and per-project `memory_summary.md` (with budget bars & injection counts), `MEMORY.md`, `rollout_summaries/` (with safe deletion + optional paired Engram soft-delete), and `~/.agy-memory` Git history with forward-commit revert.
+     - **配置**: Configure auto/manual consolidation models and trigger thresholds persisted atomically to `~/.agy-memory/config.json`.
 
 ## Automatic Background Consolidation (Plan B)
 
@@ -39,14 +47,36 @@ Zero-daemon, 100% local dual-layer persistent memory plugin for Antigravity, com
   - **In-flight guard**: any unfinished `consolidation_runs` row (`finished_at IS NULL`) started within the last `30` minutes suppresses new triggers.
   - **Non-blocking**: `rules/AGENTS.md` instructs the main agent to launch one background `Memory Consolidator` (`Gemini Helium (Low)`) subagent in parallel and answer the user without waiting.
 
-### Environment Variable Knobs
+### Persistent Configuration (`~/.agy-memory/config.json`) & Environment Overrides
+
+Settings are stored in `~/.agy-memory/config.json` (gitignored inside `~/.agy-memory/`, written atomically via `config.json.tmp` -> `rename`, and editable from the **「记忆」->「配置」** tab):
+
+```json
+{
+  "version": 1,
+  "auto_consolidate": {
+    "enabled": true,
+    "model": "Gemini Helium (Low)",
+    "min_sessions": 5,
+    "max_hours": 24
+  },
+  "manual_consolidate": {
+    "model": "Gemini Helium (Medium)"
+  }
+}
+```
+
+Resolution precedence is strictly **Environment Variables > `~/.agy-memory/config.json` > Compiled Defaults** (if `config.json` is missing or corrupt, defaults are used safely):
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `AGY_MEMORY_AUTO_CONSOLIDATE` | enabled (`1`) | Set to `0`, `false`, or `off` to disable automatic background triggers (manual `/consolidate-memory` still works) |
+| `AGY_MEMORY_AUTO_MODEL` | `Gemini Helium (Low)` | Override model used for automatic background consolidation (`<auto-consolidate-due>`) |
+| `AGY_MEMORY_MANUAL_MODEL` | `Gemini Helium (Medium)` | Override model used for manual `/consolidate-memory` runs (`consolidate prepare`) |
 | `AGY_MEMORY_AUTO_CONSOLIDATE_MIN_SESSIONS` | `5` | Minimum unconsolidated sessions in the 7-day window to trigger immediately |
 | `AGY_MEMORY_AUTO_CONSOLIDATE_MAX_HOURS` | `24` | Max hours since last finished run before `>= 1` unconsolidated session triggers |
 | `AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES` | `60` | Minimum minutes between automatic triggers for the same repository |
+| `AGY_MEMORY_UI_HTML` | embedded `ui/dist/index.html` | Optional local HTML file path for hot-reloading the MCP App UI without rebuilding Rust |
 
 To opt out completely and use manual `/consolidate-memory` only:
 
@@ -59,10 +89,11 @@ export AGY_MEMORY_AUTO_CONSOLIDATE=0
 ```text
 agy-memory/
 ├── plugin.json                        # Antigravity plugin manifest
-├── mcp_config.json                    # Engram stdio MCP server config
+├── mcp_config.json                    # Engram + memory-ui stdio MCP servers
 ├── hooks.json                         # SessionStart / PreToolUse / PostToolUse hooks
 ├── rules/AGENTS.md                    # Always-on dual-layer read/write memory protocol
 ├── skills/consolidate-memory/SKILL.md # /consolidate-memory in-session orchestration skill
+├── ui/                                # Single-file MCP App frontend (Vite + ext-apps -> ui/dist/index.html)
 ├── upstream/                          # Pinned openai/codex memory snapshots & sync guide
 │   ├── codex/
 │   ├── codex-sync.json
@@ -98,7 +129,7 @@ agy plugin install /path/to/agy-memory
 agy plugin list
 ```
 
-Expected `agy plugin list` components: `1 skill, 1 rule, 1 MCP server, 1 hook`.
+Expected `agy plugin list` components: `1 skill, 1 rule, 2 MCP servers, 1 hook` (`engram`, `memory-ui`).
 
 ## Usage
 

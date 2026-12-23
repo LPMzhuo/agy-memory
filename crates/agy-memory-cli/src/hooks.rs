@@ -158,9 +158,12 @@ pub fn evaluate_auto_consolidate(
     }
 
     let meta_key = StateDb::auto_trigger_meta_key(repo_id);
-    let (last_consolidated_at, in_flight, last_auto_trigger_at) = if ctx.state_db_path().is_file() {
-        match StateDb::open_with_timeout(&ctx.state_db_path(), std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS)) {
-            Ok(db) => {
+    let (last_consolidated_at, in_flight, last_auto_trigger_at) =
+        match StateDb::open_readonly_with_timeout(
+            &ctx.state_db_path(),
+            std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS),
+        ) {
+            Ok(Some(db)) => {
                 let last_run = db.last_finished_run(repo_id).ok().flatten().and_then(|r| r.finished_at);
                 let in_flight = db
                     .has_in_flight_run(ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
@@ -168,14 +171,12 @@ pub fn evaluate_auto_consolidate(
                 let last_trigger = db.get_meta(&meta_key).ok().flatten();
                 (last_run, in_flight, last_trigger)
             }
+            Ok(None) => (None, false, None),
             Err(err) => {
                 eprintln!("agy-memory hook: cannot read state.db for auto-consolidate: {err:#}");
                 (None, false, None)
             }
-        }
-    } else {
-        (None, false, None)
-    };
+        };
 
     let cfg = &ctx.auto_consolidate;
     // Cap durations to ~100 years so extreme env overrides can never overflow chrono::Duration.
@@ -246,13 +247,30 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
         return Ok(json!({}));
     }
 
-    if auto_eval.due {
-        let meta_key = StateDb::auto_trigger_meta_key(repo_id.as_deref());
-        if let Err(err) =
-            StateDb::open_with_timeout(&ctx.state_db_path(), std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS))
-                .and_then(|db| db.set_meta(&meta_key, &now_rfc3339(ctx.now)))
-        {
-            eprintln!("agy-memory hook: failed to record auto-trigger cooldown: {err:#}");
+    match StateDb::open_with_timeout(&ctx.state_db_path(), std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS)) {
+        Ok(db) => {
+            if global.is_some()
+                && let Err(err) = db.record_usage("file:global/memory_summary.md", "file", Some("global"), ctx.now)
+            {
+                eprintln!("agy-memory hook: failed to record global summary injection: {err:#}");
+            }
+            if project.is_some()
+                && let Some(id) = repo_id.as_deref()
+            {
+                let key = format!("file:projects/{id}/memory_summary.md");
+                if let Err(err) = db.record_usage(&key, "file", Some(id), ctx.now) {
+                    eprintln!("agy-memory hook: failed to record project summary injection: {err:#}");
+                }
+            }
+            if auto_eval.due {
+                let meta_key = StateDb::auto_trigger_meta_key(repo_id.as_deref());
+                if let Err(err) = db.set_meta(&meta_key, &now_rfc3339(ctx.now)) {
+                    eprintln!("agy-memory hook: failed to record auto-trigger cooldown: {err:#}");
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("agy-memory hook: failed to open state.db in session-start: {err:#}");
         }
     }
 
@@ -288,13 +306,15 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "unknown".to_string());
         let conv_display = current.unwrap_or("unknown");
+        let auto_model = &ctx.auto_consolidate.model;
         msg.push_str(&format!(
             "\n<auto-consolidate-due>\n\
              Reason: {reason} ({backlog} unconsolidated session(s) in last {BACKLOG_WINDOW_DAYS} days)\n\
              Workspace: {cwd_display}\n\
              Conversation ID: {conv_display}\n\
+             Model: {auto_model}\n\
              Action: Follow the `Background consolidation` rule — launch one background \
-             `invoke_subagent(TypeName=\"self\", Role=\"Memory Consolidator\", Model=\"Gemini Helium (Low)\")` \
+             `invoke_subagent(TypeName=\"self\", Role=\"Memory Consolidator\", Model=\"{auto_model}\")` \
              to run `consolidate-memory` in background auto mode for this workspace \
              (passing `--current-conversation {conv_display}`) without blocking the user's prompt.\n\
              </auto-consolidate-due>\n"
@@ -786,5 +806,38 @@ mod tests {
         assert_eq!(payload_cwd(&json!({"cwd": "", "workspacePaths": ["file:///b"]})), Some(PathBuf::from("/b")));
         assert_eq!(payload_cwd(&json!({"workspacePaths": ["/c"]})), Some(PathBuf::from("/c")));
         assert_eq!(payload_cwd(&json!({})), None);
+    }
+
+    #[test]
+    fn session_start_counts_summary_injections_and_emits_dynamic_auto_model() {
+        let tmp = TempDir::new().unwrap();
+        let mut c = ctx(&tmp);
+        c.auto_consolidate.model = "Gemini Hydrogen (Medium)".to_string();
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let repo = resolve_repo(&work);
+        fs::create_dir_all(c.global_dir()).unwrap();
+        fs::create_dir_all(c.project_dir(&repo.repo_id)).unwrap();
+        fs::write(c.global_dir().join("memory_summary.md"), "v1\n- Global pref\n").unwrap();
+        fs::write(c.project_dir(&repo.repo_id).join("memory_summary.md"), "v1\n- Repo fact\n").unwrap();
+        seed_sessions(&c, 6);
+        let mut later = c.clone();
+        later.now = c.now + chrono::Duration::seconds(600);
+
+        let input = json!({"cwd": work.display().to_string(), "conversationId": "conv-0"}).to_string();
+        let out1 = run_hook_on_input(HookKind::SessionStart, &input, &later);
+        let v1: Value = serde_json::from_str(&out1).unwrap();
+        let msg1 = v1["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+        assert!(msg1.contains("Model: Gemini Hydrogen (Medium)"), "{msg1}");
+        assert!(msg1.contains("Model=\"Gemini Hydrogen (Medium)\""), "{msg1}");
+
+        // Second SessionStart increments summary injection counts again even when auto-consolidate is in cooldown.
+        let _ = run_hook_on_input(HookKind::SessionStart, &input, &later);
+        let db = StateDb::open_readonly(&later.state_db_path()).unwrap().unwrap();
+        let g = db.usage("file:global/memory_summary.md").unwrap().unwrap();
+        assert_eq!(g.usage_count, 2);
+        let p_key = format!("file:projects/{}/memory_summary.md", repo.repo_id);
+        let p = db.usage(&p_key).unwrap().unwrap();
+        assert_eq!(p.usage_count, 2);
     }
 }

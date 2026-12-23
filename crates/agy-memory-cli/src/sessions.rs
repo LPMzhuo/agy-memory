@@ -23,14 +23,18 @@ pub struct CandidateSession {
     pub title: Option<String>,
 }
 
-/// Load session watermarks without creating `state.db` when it is absent.
+/// Load session watermarks without creating or mutating `state.db`.
 pub fn load_session_rows(ctx: &Ctx) -> HashMap<String, SessionRow> {
     let path = ctx.state_db_path();
-    if !path.is_file() {
-        return HashMap::new();
-    }
-    match StateDb::open(&path).and_then(|db| db.all_sessions()) {
-        Ok(rows) => rows,
+    match StateDb::open_readonly(&path) {
+        Ok(Some(db)) => match db.all_sessions() {
+            Ok(rows) => rows,
+            Err(err) => {
+                eprintln!("agy-memory: cannot read state.db sessions: {err:#}");
+                HashMap::new()
+            }
+        },
+        Ok(None) => HashMap::new(),
         Err(err) => {
             eprintln!("agy-memory: cannot read state.db sessions: {err:#}");
             HashMap::new()

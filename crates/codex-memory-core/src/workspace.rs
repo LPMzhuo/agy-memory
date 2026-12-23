@@ -14,7 +14,7 @@ pub const WORKSPACE_DIFF_FILENAME: &str = "phase2_workspace_diff.md";
 /// Maximum UTF-8 bytes of unified diff written into `phase2_workspace_diff.md`.
 pub const WORKSPACE_DIFF_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-const DEFAULT_GITIGNORE: &str = "state.db*\n.staging/\nphase2_workspace_diff.md\n";
+const DEFAULT_GITIGNORE: &str = "state.db*\n.staging/\nphase2_workspace_diff.md\nconfig.json\nconfig.json.tmp\n";
 
 /// File change status relative to the previous memory git baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

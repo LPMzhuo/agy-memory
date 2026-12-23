@@ -79,16 +79,12 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         Err(e) => (None, None, Some(format!("{e:#}"))),
     };
 
-    let (last_run_repo, last_run_any) = if ctx.state_db_path().is_file() {
-        match StateDb::open(&ctx.state_db_path()) {
-            Ok(db) => (
-                db.last_finished_run(Some(&repo.repo_id)).ok().flatten(),
-                db.last_finished_run(None).ok().flatten(),
-            ),
-            Err(_) => (None, None),
-        }
-    } else {
-        (None, None)
+    let (last_run_repo, last_run_any) = match StateDb::open_readonly(&ctx.state_db_path()) {
+        Ok(Some(db)) => (
+            db.last_finished_run(Some(&repo.repo_id)).ok().flatten(),
+            db.last_finished_run(None).ok().flatten(),
+        ),
+        Ok(None) | Err(_) => (None, None),
     };
 
     let unconsolidated = count_backlog(ctx, Some(&repo.repo_id), None, BACKLOG_WINDOW_DAYS);
@@ -126,6 +122,10 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         "auto_consolidate_due": auto_eval.due,
         "auto_consolidate_reason": auto_eval.reason,
         "last_auto_trigger_at": auto_eval.last_auto_trigger_at,
+        "models": {
+            "manual": ctx.manual_model,
+            "auto": ctx.auto_consolidate.model,
+        },
     }))
 }
 
@@ -198,6 +198,13 @@ pub fn render_human(v: &Value) -> String {
         ));
     } else {
         out.push(format!("Auto-consolidate: not due (last auto-trigger: {last_trigger})"));
+    }
+    if let Some(models) = v.get("models") {
+        out.push(format!(
+            "Models: manual={}, auto={}",
+            models["manual"].as_str().unwrap_or("?"),
+            models["auto"].as_str().unwrap_or("?"),
+        ));
     }
     out.join("\n")
 }

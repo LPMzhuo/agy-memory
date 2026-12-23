@@ -113,7 +113,7 @@ impl MemoryPaths {
 
         let gitignore_path = self.root.join(".gitignore");
         if !gitignore_path.exists() {
-            let default_ignore = format!("state.db*\n{STAGING_SUBDIR}/\n{WORKSPACE_DIFF_FILENAME}\n");
+            let default_ignore = format!("state.db*\n{STAGING_SUBDIR}/\n{WORKSPACE_DIFF_FILENAME}\nconfig.json\nconfig.json.tmp\n");
             fs::write(&gitignore_path, default_ignore)
                 .map_err(|e| CoreError::io(&gitignore_path, e))?;
         }
@@ -443,6 +443,8 @@ mod tests {
         assert!(ignore.contains("state.db*"));
         assert!(ignore.contains(".staging/"));
         assert!(ignore.contains("phase2_workspace_diff.md"));
+        assert!(ignore.contains("config.json"));
+        assert!(ignore.contains("config.json.tmp"));
     }
 
     #[test]

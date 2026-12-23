@@ -387,6 +387,10 @@ pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
         "phase1_system_path": phase1_system_path,
         "phase1_prompt_path": phase1_prompt_path,
         "phase1_results_path": phase1_results_path,
+        "models": {
+            "manual": ctx.manual_model,
+            "auto": ctx.auto_consolidate.model,
+        },
         "nothing_to_do": work_units.is_empty(),
     }))
 }

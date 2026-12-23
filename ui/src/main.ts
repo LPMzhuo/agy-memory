@@ -1,0 +1,899 @@
+import './styles.css';
+import { MemoryApiBridge } from './api';
+import { DrawerView } from './components/drawer';
+import { ModalManager } from './components/modal';
+import { ToastManager } from './components/toast';
+import { ConfigTabView } from './tabs/config';
+import { HandbooksTabView } from './tabs/handbooks';
+import { OverviewTabView, type OverviewFilterState } from './tabs/overview';
+import type {
+  ActiveTab,
+  ConfigData,
+  ConfigResponse,
+  GitCommitItem,
+  HandbooksResponse,
+  ListMemoriesResponse,
+  MemoryDetail,
+  MemoryListItem,
+  OverviewData,
+  RolloutDetail,
+  RolloutSummaryItem,
+} from './types';
+import { escapeHtml, formatLocalTime, formatNumber, ICONS } from './utils';
+
+class AgyMemoryApp {
+  private readonly bridge = new MemoryApiBridge();
+  private readonly toast = new ToastManager();
+  private readonly modal = new ModalManager();
+  private readonly drawer: DrawerView;
+  private readonly overviewTab: OverviewTabView;
+  private readonly handbooksTab: HandbooksTabView;
+  private readonly configTab: ConfigTabView;
+
+  private activeTab: ActiveTab = 'overview';
+  private statusMode: 'loading' | 'ready' | 'error' = 'loading';
+  private refreshing = false;
+
+  // Tab 1 state
+  private overview: OverviewData | null = null;
+  private listResponse: ListMemoriesResponse | null = null;
+  private listLoading = false;
+  private listError: string | null = null;
+  private listRequestSeq = 0;
+  private searchTimer: number | null = null;
+  private selectedIds = new Set<number>();
+  private filter: OverviewFilterState = {
+    query: '',
+    project: '',
+    mem_type: '',
+    important_only: false,
+    deleted_only: false,
+    sort_by: 'usage',
+    limit: 25,
+    offset: 0,
+  };
+
+  // Tab 2 state
+  private handbooks: HandbooksResponse | null = null;
+  private handbooksLoading = false;
+  private handbooksError: string | null = null;
+  private selectedScope: string | undefined = undefined;
+
+  // Tab 3 state
+  private configRes: ConfigResponse | null = null;
+  private configLoading = false;
+  private configSaving = false;
+  private configError: string | null = null;
+
+  // DOM slots
+  private rootEl: HTMLElement | null = null;
+  private tabContentEl: HTMLElement | null = null;
+  private statusDotEl: HTMLElement | null = null;
+  private statusLabelEl: HTMLElement | null = null;
+  private refreshBtnEl: HTMLButtonElement | null = null;
+  private tabButtons = new Map<ActiveTab, HTMLButtonElement>();
+  private overviewMounted = false;
+
+  constructor() {
+    this.drawer = new DrawerView({
+      onTogglePin: (detail) => {
+        void this.handlePinToggle(detail.id, !detail.pinned);
+      },
+      onSoftDeleteMemory: (detail) => {
+        this.requestSoftDelete([
+          {
+            id: detail.id,
+            title: detail.title,
+            preview: '',
+            mem_type: detail.mem_type,
+            project: detail.project,
+            scope: detail.scope,
+            topic_key: detail.topic_key,
+            pinned: detail.pinned,
+            created_at: detail.created_at,
+            updated_at: detail.updated_at,
+            deleted_at: detail.deleted_at,
+            revision_count: detail.revision_count,
+            usage_count: detail.usage_count,
+            last_usage: detail.last_usage,
+            is_important: detail.is_important,
+          },
+        ]);
+      },
+      onRestoreMemory: (detail) => {
+        void this.executeRestore([detail.id]);
+      },
+      onHardDeleteMemory: (detail) => {
+        this.confirmHardDelete([
+          {
+            id: detail.id,
+            title: detail.title,
+            preview: '',
+            mem_type: detail.mem_type,
+            project: detail.project,
+            scope: detail.scope,
+            topic_key: detail.topic_key,
+            pinned: detail.pinned,
+            created_at: detail.created_at,
+            updated_at: detail.updated_at,
+            deleted_at: detail.deleted_at,
+            revision_count: detail.revision_count,
+            usage_count: detail.usage_count,
+            last_usage: detail.last_usage,
+            is_important: detail.is_important,
+          },
+        ]);
+      },
+      onOpenPairedRollout: (relPath) => {
+        void this.openRolloutDrawer(relPath);
+      },
+      onDeleteRollout: (detail) => {
+        this.confirmDeleteRollout({
+          rel_path: detail.rel_path,
+          filename: detail.filename,
+          created_at: detail.created_at,
+          size_bytes: detail.size_bytes,
+          usage_count: detail.usage_count,
+          last_usage: detail.last_usage,
+          paired_engram_topic: detail.paired_engram_topic,
+        });
+      },
+    });
+
+    this.overviewTab = new OverviewTabView({
+      onFilterChange: (patch, resetOffset = true) => {
+        const trashChanged =
+          patch.deleted_only !== undefined && patch.deleted_only !== this.filter.deleted_only;
+        this.filter = {
+          ...this.filter,
+          ...patch,
+          offset: resetOffset ? 0 : patch.offset ?? this.filter.offset,
+        };
+        if (trashChanged) {
+          this.selectedIds.clear();
+        }
+        this.renderActiveTab();
+        void this.loadMemories();
+      },
+      onQueryInput: (query) => {
+        this.filter.query = query;
+        this.filter.offset = 0;
+        if (this.searchTimer !== null) {
+          window.clearTimeout(this.searchTimer);
+        }
+        this.searchTimer = window.setTimeout(() => {
+          this.searchTimer = null;
+          void this.loadMemories();
+        }, 280);
+      },
+      onPageChange: (nextOffset) => {
+        this.filter.offset = nextOffset;
+        void this.loadMemories();
+      },
+      onToggleSelect: (id, checked) => {
+        if (checked) this.selectedIds.add(id);
+        else this.selectedIds.delete(id);
+        this.renderActiveTab();
+      },
+      onToggleSelectAll: (ids, checked) => {
+        for (const id of ids) {
+          if (checked) this.selectedIds.add(id);
+          else this.selectedIds.delete(id);
+        }
+        this.renderActiveTab();
+      },
+      onClearSelection: () => {
+        this.selectedIds.clear();
+        this.renderActiveTab();
+      },
+      onOpenMemoryDetail: (id) => {
+        void this.openMemoryDrawer(id);
+      },
+      onTogglePin: (item) => {
+        void this.handlePinToggle(item.id, !item.pinned);
+      },
+      onSoftDelete: (items) => {
+        this.requestSoftDelete(items);
+      },
+      onRestore: (ids) => {
+        void this.executeRestore(ids);
+      },
+      onHardDelete: (items) => {
+        this.confirmHardDelete(items);
+      },
+      onBatchPin: (ids, pin) => {
+        void this.executeBatchPin(ids, pin);
+      },
+    });
+
+    this.handbooksTab = new HandbooksTabView({
+      onSelectScope: (scope) => {
+        this.selectedScope = scope;
+        void this.loadHandbooks(scope);
+      },
+      onPreviewRollout: (relPath) => {
+        void this.openRolloutDrawer(relPath);
+      },
+      onDeleteRollout: (item) => {
+        this.confirmDeleteRollout(item);
+      },
+      onRevertCommit: (commit) => {
+        this.confirmRevertCommit(commit);
+      },
+    });
+
+    this.configTab = new ConfigTabView({
+      onSave: async (cfg) => {
+        await this.saveConfig(cfg);
+      },
+      onResetDefaults: () => {
+        this.toast.show('已填入默认配置，请点击「保存配置」写入磁盘', 'info', 2800);
+      },
+    });
+  }
+
+  start(root: HTMLElement): void {
+    this.rootEl = root;
+    this.renderShell();
+    this.renderActiveTab();
+
+    void this.bridge.connect({
+      onToolInput: () => {
+        this.setStatus('loading', '正在载入面板…');
+      },
+      onInitialOverview: (overview) => {
+        this.overview = overview;
+        this.setStatus('ready', `${formatNumber(overview.active_memories)} 条有效记忆`);
+        this.renderActiveTab();
+        // Immediately fetch Tab 1 memory list via app.callServerTool
+        void this.loadMemories();
+      },
+      onFallbackLoad: () => {
+        void this.loadInitialFallback();
+      },
+      onConnectError: (err) => {
+        this.setStatus('error', '连接异常');
+        this.listError = err.message;
+        this.renderActiveTab();
+        this.toast.show(`MCP 连接失败：${err.message}`, 'error', 6000);
+      },
+    });
+  }
+
+  private renderShell(): void {
+    if (!this.rootEl) return;
+    this.rootEl.innerHTML = `
+      <div class="app-shell">
+        <header class="topbar">
+          <div class="topbar-left">
+            <div class="brand">
+              <span class="brand-icon">${ICONS.brain}</span>
+              <span>记忆</span>
+            </div>
+            <nav class="tabs" role="tablist" aria-label="记忆面板导航">
+              <button type="button" class="tab-btn active" role="tab" data-tab="overview">
+                <span>记忆总览</span>
+              </button>
+              <button type="button" class="tab-btn" role="tab" data-tab="handbooks">
+                ${ICONS.book}<span>双层手册</span>
+              </button>
+              <button type="button" class="tab-btn" role="tab" data-tab="config">
+                ${ICONS.sliders}<span>配置</span>
+              </button>
+            </nav>
+          </div>
+          <div class="topbar-right">
+            <span class="status-pill">
+              <span class="status-dot loading" data-status-dot></span>
+              <span data-status-label>正在连接…</span>
+            </span>
+            <button type="button" class="btn btn-sm" data-refresh-btn title="刷新当前页签">
+              <span data-refresh-icon style="display:inline-flex;">${ICONS.refresh}</span>
+              <span>刷新</span>
+            </button>
+          </div>
+        </header>
+
+        <main class="main-content" data-tab-content></main>
+        <div data-drawer-host></div>
+        <div data-modal-host></div>
+        <div class="toast-container" data-toast-host></div>
+      </div>
+    `;
+
+    this.tabContentEl = this.rootEl.querySelector('[data-tab-content]');
+    this.statusDotEl = this.rootEl.querySelector('[data-status-dot]');
+    this.statusLabelEl = this.rootEl.querySelector('[data-status-label]');
+    this.refreshBtnEl = this.rootEl.querySelector('[data-refresh-btn]');
+
+    const drawerHost = this.rootEl.querySelector<HTMLElement>('[data-drawer-host]');
+    const modalHost = this.rootEl.querySelector<HTMLElement>('[data-modal-host]');
+    const toastHost = this.rootEl.querySelector<HTMLElement>('[data-toast-host]');
+
+    if (drawerHost) this.drawer.mount(drawerHost);
+    if (modalHost) this.modal.mount(modalHost);
+    if (toastHost) this.toast.mount(toastHost);
+
+    this.rootEl.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      const tab = btn.dataset.tab as ActiveTab;
+      this.tabButtons.set(tab, btn);
+      btn.addEventListener('click', () => this.switchTab(tab));
+    });
+
+    this.refreshBtnEl?.addEventListener('click', () => {
+      void this.refreshCurrentTab();
+    });
+  }
+
+  private setStatus(mode: 'loading' | 'ready' | 'error', text: string): void {
+    this.statusMode = mode;
+    if (this.statusDotEl) {
+      this.statusDotEl.className = `status-dot${mode === 'ready' ? '' : ' ' + mode}`;
+    }
+    if (this.statusLabelEl) {
+      this.statusLabelEl.textContent = text;
+    }
+  }
+
+  private setRefreshing(flag: boolean): void {
+    this.refreshing = flag;
+    if (this.refreshBtnEl) {
+      this.refreshBtnEl.disabled = flag;
+      const iconWrap = this.refreshBtnEl.querySelector('[data-refresh-icon]');
+      if (iconWrap) {
+        iconWrap.classList.toggle('spin', flag);
+      }
+    }
+  }
+
+  private switchTab(tab: ActiveTab): void {
+    if (this.activeTab === tab) return;
+    this.activeTab = tab;
+    this.overviewMounted = false;
+    this.tabButtons.forEach((btn, key) => {
+      btn.classList.toggle('active', key === tab);
+      btn.setAttribute('aria-selected', String(key === tab));
+    });
+    this.renderActiveTab();
+
+    if (tab === 'overview') {
+      if (!this.overview) void this.loadOverview();
+      if (!this.listResponse && !this.listLoading) void this.loadMemories();
+    } else if (tab === 'handbooks') {
+      if (!this.handbooks && !this.handbooksLoading) {
+        void this.loadHandbooks(this.selectedScope);
+      }
+    } else if (tab === 'config') {
+      if (!this.configRes && !this.configLoading) {
+        void this.loadConfig(true);
+      }
+    }
+  }
+
+  private renderActiveTab(): void {
+    if (!this.tabContentEl) return;
+
+    if (this.activeTab === 'overview') {
+      const vm = {
+        overview: this.overview,
+        list: this.listResponse,
+        listLoading: this.listLoading,
+        listError: this.listError,
+        filter: this.filter,
+        selectedIds: this.selectedIds,
+      };
+      if (!this.overviewMounted) {
+        this.overviewTab.mount(this.tabContentEl, vm);
+        this.overviewMounted = true;
+      } else {
+        this.overviewTab.update(vm);
+      }
+      return;
+    }
+
+    if (this.activeTab === 'handbooks') {
+      this.handbooksTab.mount(this.tabContentEl, {
+        data: this.handbooks,
+        loading: this.handbooksLoading,
+        error: this.handbooksError,
+      });
+      return;
+    }
+
+    this.configTab.mount(this.tabContentEl, {
+      data: this.configRes,
+      loading: this.configLoading,
+      saving: this.configSaving,
+      error: this.configError,
+    });
+  }
+
+  private async loadInitialFallback(): Promise<void> {
+    this.setStatus('loading', '正在拉取数据…');
+    await Promise.all([this.loadOverview(), this.loadMemories()]);
+  }
+
+  private async refreshCurrentTab(): Promise<void> {
+    if (this.refreshing) return;
+    this.setRefreshing(true);
+    try {
+      if (this.activeTab === 'overview') {
+        await Promise.all([this.loadOverview(), this.loadMemories()]);
+      } else if (this.activeTab === 'handbooks') {
+        await this.loadHandbooks(this.selectedScope);
+      } else {
+        await this.loadConfig(true);
+      }
+      this.toast.show('已刷新数据', 'info', 1800);
+    } finally {
+      this.setRefreshing(false);
+    }
+  }
+
+  private async loadOverview(): Promise<void> {
+    try {
+      const ov = await this.bridge.getOverview();
+      this.overview = ov;
+      this.setStatus('ready', `${formatNumber(ov.active_memories)} 条有效记忆`);
+      if (this.activeTab === 'overview') this.renderActiveTab();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus('error', '概览加载失败');
+      this.toast.show(`获取概览失败：${msg}`, 'error');
+    }
+  }
+
+  private async loadMemories(): Promise<void> {
+    const reqSeq = ++this.listRequestSeq;
+    this.listLoading = true;
+    this.listError = null;
+    if (this.activeTab === 'overview') this.renderActiveTab();
+
+    try {
+      const res = await this.bridge.listMemories({
+        query: this.filter.query,
+        project: this.filter.project || undefined,
+        mem_type: this.filter.mem_type || undefined,
+        important_only: this.filter.important_only || undefined,
+        deleted_only: this.filter.deleted_only || undefined,
+        sort_by: this.filter.sort_by,
+        limit: this.filter.limit,
+        offset: this.filter.offset,
+      });
+      if (reqSeq !== this.listRequestSeq) return;
+      if (res.items.length === 0 && res.total > 0 && this.filter.offset > 0) {
+        const lastValidOffset = Math.max(
+          0,
+          Math.floor((res.total - 1) / Math.max(1, this.filter.limit)) * this.filter.limit,
+        );
+        if (lastValidOffset !== this.filter.offset) {
+          this.filter.offset = lastValidOffset;
+          void this.loadMemories();
+          return;
+        }
+      }
+      this.listResponse = res;
+      this.listLoading = false;
+      if (this.overview && this.statusMode !== 'ready') {
+        this.setStatus('ready', `${formatNumber(this.overview.active_memories)} 条有效记忆`);
+      } else if (!this.overview) {
+        this.setStatus('ready', `${formatNumber(res.total)} 条记录`);
+      }
+      if (this.activeTab === 'overview') this.renderActiveTab();
+    } catch (err) {
+      if (reqSeq !== this.listRequestSeq) return;
+      this.listLoading = false;
+      this.listError = err instanceof Error ? err.message : String(err);
+      if (this.activeTab === 'overview') this.renderActiveTab();
+    }
+  }
+
+  private async openMemoryDrawer(id: number): Promise<void> {
+    this.drawer.setLoading(`记忆 #${id}`);
+    try {
+      const detail = await this.bridge.getMemoryDetail(id);
+      this.drawer.openMemory(detail);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.drawer.setError(`记忆 #${id}`, msg);
+    }
+  }
+
+  private async openRolloutDrawer(relPath: string): Promise<void> {
+    const filename = relPath.split('/').pop() || relPath;
+    this.drawer.setLoading(filename);
+    try {
+      const detail = await this.bridge.getRolloutDetail(relPath);
+      this.drawer.openRollout(detail);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.drawer.setError(filename, msg);
+    }
+  }
+
+  private async handlePinToggle(id: number, pin: boolean): Promise<void> {
+    try {
+      const res = await this.bridge.mutateMemory({
+        action: pin ? 'pin' : 'unpin',
+        ids: [id],
+      });
+      if (!res.ok) {
+        this.toast.show(res.message || '置顶状态更新失败', 'warning');
+        return;
+      }
+      this.toast.show(pin ? `已置顶记忆 #${id}` : `已取消置顶记忆 #${id}`, 'success');
+      await Promise.all([this.loadOverview(), this.loadMemories(), this.refreshDrawerIfMemory(id)]);
+    } catch (err) {
+      this.toast.show(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async executeBatchPin(ids: number[], pin: boolean): Promise<void> {
+    try {
+      const res = await this.bridge.mutateMemory({
+        action: pin ? 'pin' : 'unpin',
+        ids,
+      });
+      if (!res.ok) {
+        this.toast.show(res.message || '批量置顶操作失败', 'warning');
+        return;
+      }
+      this.toast.show(
+        pin ? `已批量置顶 ${res.affected} 条记忆` : `已批量取消置顶 ${res.affected} 条记忆`,
+        'success',
+      );
+      this.selectedIds.clear();
+      await Promise.all([this.loadOverview(), this.loadMemories()]);
+    } catch (err) {
+      this.toast.show(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private requestSoftDelete(items: MemoryListItem[]): void {
+    if (items.length === 0) return;
+    const pinnedItems = items.filter((it) => it.pinned);
+    if (pinnedItems.length > 0) {
+      this.openPinnedGuardDialog(
+        items.length > 1 ? 'batch_soft_delete' : 'soft_delete',
+        items.map((it) => it.id),
+        pinnedItems.map((it) => it.id),
+        pinnedItems,
+      );
+      return;
+    }
+    void this.executeDelete(
+      items.length > 1 ? 'batch_soft_delete' : 'soft_delete',
+      items.map((it) => it.id),
+      false,
+      items,
+    );
+  }
+
+  private confirmHardDelete(items: MemoryListItem[]): void {
+    if (items.length === 0) return;
+    const ids = items.map((it) => it.id);
+    const previewList = items
+      .slice(0, 5)
+      .map((it) => `<li><span class="mono">#${it.id}</span> ${escapeHtml(it.title)}</li>`)
+      .join('');
+    const more = items.length > 5 ? `<li>… 其余 ${items.length - 5} 条</li>` : '';
+
+    this.modal.open({
+      title: '永久清空记忆',
+      icon: ICONS.warning,
+      bodyHtml: `
+        <p style="margin:0;">确定要永久删除以下 <strong>${items.length}</strong> 条记忆吗？此操作将直接从 <span class="mono">engram.db</span> 移除记录与全文索引，<strong>无法恢复</strong>。</p>
+        <ul class="md-list" style="margin:0;">${previewList}${more}</ul>
+      `,
+      actions: [
+        { id: 'cancel', label: '取消' },
+        { id: 'confirm', label: '确认永久清空', variant: 'danger' },
+      ],
+      onAction: async (actionId) => {
+        if (actionId === 'confirm') {
+          await this.executeDelete('hard_delete', ids, false, items);
+        }
+      },
+    });
+  }
+
+  private async executeDelete(
+    action: 'soft_delete' | 'batch_soft_delete' | 'hard_delete',
+    ids: number[],
+    forcePinned: boolean,
+    knownItems: MemoryListItem[] = [],
+  ): Promise<void> {
+    try {
+      const res = await this.bridge.mutateMemory({
+        action,
+        ids,
+        force_pinned: forcePinned ? true : undefined,
+      });
+
+      if (!res.ok) {
+        if (res.pinned_blocked_ids && res.pinned_blocked_ids.length > 0) {
+          this.openPinnedGuardDialog(action, ids, res.pinned_blocked_ids, knownItems, res.message);
+          return;
+        }
+        this.toast.show(res.message || '删除操作未完成', 'warning');
+        return;
+      }
+
+      const verb = action === 'hard_delete' ? '已永久清空' : '已移入回收站';
+      this.toast.show(`${verb} ${res.affected} 条记忆`, 'success');
+      for (const id of ids) {
+        this.selectedIds.delete(id);
+      }
+      const ds = this.drawer.getState();
+      if (ds.kind === 'memory' && ids.includes(ds.detail.id)) {
+        if (action === 'hard_delete') {
+          this.drawer.close();
+        } else {
+          await this.refreshDrawerIfMemory(ds.detail.id);
+        }
+      }
+      await Promise.all([this.loadOverview(), this.loadMemories()]);
+    } catch (err) {
+      this.toast.show(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private openPinnedGuardDialog(
+    action: 'soft_delete' | 'batch_soft_delete' | 'hard_delete',
+    allIds: number[],
+    blockedIds: number[],
+    knownItems: MemoryListItem[],
+    serverMsg?: string,
+  ): void {
+    const itemById = new Map(knownItems.map((it) => [it.id, it]));
+    const blockedList = blockedIds
+      .slice(0, 6)
+      .map((id) => {
+        const it = itemById.get(id);
+        return `<li><span class="mono">#${id}</span> ${escapeHtml(it?.title || '已置顶记忆')}</li>`;
+      })
+      .join('');
+    const extra = blockedIds.length > 6 ? `<li>… 其余 ${blockedIds.length - 6} 条已置顶</li>` : '';
+    const isHard = action === 'hard_delete';
+
+    this.modal.open({
+      title: '已置顶记忆保护',
+      icon: ICONS.warning,
+      bodyHtml: `
+        <p style="margin:0;">${escapeHtml(
+          serverMsg || `选中的条目中包含 ${blockedIds.length} 条已置顶记忆，受防误删保护已拦截。`,
+        )}</p>
+        <ul class="md-list" style="margin:0;">${blockedList}${extra}</ul>
+        <p style="margin:0;" class="muted">你可以先仅取消这些条目的置顶状态，或直接强制${
+          isHard ? '永久清空' : '移入回收站'
+        }。</p>
+      `,
+      actions: [
+        { id: 'cancel', label: '取消' },
+        { id: 'unpin', label: '先取消置顶', variant: 'warning' },
+        { id: 'force', label: isHard ? '强制永久清空' : '强制移入回收站', variant: 'danger' },
+      ],
+      onAction: async (choice) => {
+        if (choice === 'unpin') {
+          const res = await this.bridge.mutateMemory({ action: 'unpin', ids: blockedIds });
+          if (res.ok) {
+            this.toast.show(`已取消置顶 ${res.affected} 条记忆`, 'success');
+            const ds = this.drawer.getState();
+            if (ds.kind === 'memory' && blockedIds.includes(ds.detail.id)) {
+              await this.refreshDrawerIfMemory(ds.detail.id);
+            }
+            await Promise.all([this.loadOverview(), this.loadMemories()]);
+          } else {
+            this.toast.show(res.message || '取消置顶失败', 'warning');
+          }
+          return;
+        }
+        if (choice === 'force') {
+          await this.executeDelete(action, allIds, true, knownItems);
+        }
+      },
+    });
+  }
+
+  private async executeRestore(ids: number[]): Promise<void> {
+    try {
+      const res = await this.bridge.mutateMemory({ action: 'restore', ids });
+      if (!res.ok) {
+        this.toast.show(res.message || '恢复失败', 'warning');
+        return;
+      }
+      this.toast.show(`已恢复 ${res.affected} 条记忆`, 'success');
+      for (const id of ids) {
+        this.selectedIds.delete(id);
+      }
+      const ds = this.drawer.getState();
+      if (ds.kind === 'memory' && ids.includes(ds.detail.id)) {
+        await this.refreshDrawerIfMemory(ds.detail.id);
+      }
+      await Promise.all([this.loadOverview(), this.loadMemories()]);
+    } catch (err) {
+      this.toast.show(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async refreshDrawerIfMemory(id: number): Promise<void> {
+    const ds = this.drawer.getState();
+    if (ds.kind === 'memory' && ds.detail.id === id) {
+      try {
+        const fresh: MemoryDetail = await this.bridge.getMemoryDetail(id);
+        this.drawer.openMemory(fresh);
+      } catch {
+        // ignore if already removed
+      }
+    }
+  }
+
+  private async loadHandbooks(scope?: string): Promise<void> {
+    this.handbooksLoading = true;
+    this.handbooksError = null;
+    if (this.activeTab === 'handbooks') this.renderActiveTab();
+
+    try {
+      const res = await this.bridge.getHandbooks(scope);
+      this.handbooks = res;
+      this.selectedScope = res.selected_scope;
+      this.handbooksLoading = false;
+      if (this.activeTab === 'handbooks') this.renderActiveTab();
+    } catch (err) {
+      this.handbooksLoading = false;
+      this.handbooksError = err instanceof Error ? err.message : String(err);
+      if (this.activeTab === 'handbooks') this.renderActiveTab();
+    }
+  }
+
+  private confirmDeleteRollout(item: RolloutSummaryItem): void {
+    const hasPaired = Boolean(item.paired_engram_topic);
+    this.modal.open({
+      title: '删除会话归档摘要',
+      icon: ICONS.warning,
+      bodyHtml: `
+        <p style="margin:0;">确定删除归档文件 <span class="mono">${escapeHtml(item.rel_path)}</span> 吗？</p>
+        <p style="margin:0;" class="muted">删除后将自动在 <span class="mono">~/.agy-memory</span> 生成一条 Git 提交，可随时通过下方 Git 历史安全回滚。</p>
+        <label class="checkbox-row">
+          <input type="checkbox" data-del-paired ${hasPaired ? 'checked' : ''} />
+          <div>
+            <div><strong>同时软删 Engram 中配对的摘要</strong></div>
+            <div class="muted" style="font-size:11.5px;">${
+              hasPaired
+                ? `配对 topic_key：<span class="mono">${escapeHtml(item.paired_engram_topic!)}</span>`
+                : '当前文件未检测到显式配对 topic_key，勾选后仍会按规则尝试匹配软删。'
+            }</div>
+          </div>
+        </label>
+      `,
+      actions: [
+        { id: 'cancel', label: '取消' },
+        { id: 'delete', label: '确认删除', variant: 'danger' },
+      ],
+      onAction: async (choice, dialogEl) => {
+        if (choice !== 'delete') return;
+        const cb = dialogEl.querySelector<HTMLInputElement>('[data-del-paired]');
+        const alsoSoftDelete = Boolean(cb?.checked);
+        try {
+          const res = await this.bridge.mutateHandbook({
+            action: 'delete_rollout',
+            rel_path: item.rel_path,
+            also_soft_delete_engram: alsoSoftDelete,
+          });
+          if (!res.ok) {
+            this.toast.show(res.message || '删除归档失败', 'warning');
+            return;
+          }
+          const ds = this.drawer.getState();
+          if (ds.kind === 'rollout' && (ds.detail as RolloutDetail).rel_path === item.rel_path) {
+            this.drawer.close();
+          }
+          const extraEngram =
+            res.engram_soft_deleted > 0 ? `，并软删 ${res.engram_soft_deleted} 条配对 Engram 摘要` : '';
+          const shaText = res.commit_sha ? ` (${res.commit_sha.slice(0, 7)})` : '';
+          this.toast.show(`已删除 ${item.filename}${shaText}${extraEngram}`, 'success', 4500);
+          await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOverview()]);
+        } catch (err) {
+          this.toast.show(err instanceof Error ? err.message : String(err), 'error');
+        }
+      },
+    });
+  }
+
+  private confirmRevertCommit(commit: GitCommitItem): void {
+    this.modal.open({
+      title: '安全回滚双层手册',
+      icon: ICONS.git,
+      bodyHtml: `
+        <p style="margin:0;">确定将 <span class="mono">global/</span> 与 <span class="mono">projects/</span> 恢复至以下历史快照吗？</p>
+        <div class="meta-grid">
+          <div class="meta-item">
+            <span class="meta-key">目标 Commit</span>
+            <span class="meta-val mono">${escapeHtml(commit.short_sha)}</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-key">提交时间</span>
+            <span class="meta-val">${escapeHtml(formatLocalTime(commit.date, true))}</span>
+          </div>
+          <div class="meta-item" style="grid-column: 1 / -1;">
+            <span class="meta-key">提交说明</span>
+            <span class="meta-val">${escapeHtml(commit.message)}</span>
+          </div>
+        </div>
+        <p style="margin:0;" class="muted">本操作会创建一条新的正向提交（<span class="mono">revert: restore memory handbooks to ${escapeHtml(
+          commit.short_sha,
+        )}</span>），不会执行 <span class="mono">git reset --hard</span>，所有历史均可继续回溯。</p>
+      `,
+      actions: [
+        { id: 'cancel', label: '取消' },
+        { id: 'revert', label: '确认安全回滚', variant: 'primary' },
+      ],
+      onAction: async (choice) => {
+        if (choice !== 'revert') return;
+        try {
+          const res = await this.bridge.mutateHandbook({
+            action: 'revert_to_commit',
+            commit_sha: commit.sha,
+          });
+          if (!res.ok) {
+            this.toast.show(res.message || '回滚失败', 'warning');
+            return;
+          }
+          const newSha = res.commit_sha ? `，新提交 ${res.commit_sha.slice(0, 7)}` : '';
+          this.toast.show(`已安全回滚至 ${commit.short_sha}${newSha}`, 'success', 4500);
+          await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOverview()]);
+        } catch (err) {
+          this.toast.show(err instanceof Error ? err.message : String(err), 'error');
+        }
+      },
+    });
+  }
+
+  private async loadConfig(resetDraft = false): Promise<void> {
+    this.configLoading = true;
+    this.configError = null;
+    if (this.activeTab === 'config') this.renderActiveTab();
+
+    try {
+      const res = await this.bridge.getConfig();
+      this.configRes = res;
+      if (resetDraft) {
+        this.configTab.resetFromServer(res);
+      }
+      this.configLoading = false;
+      if (this.activeTab === 'config') this.renderActiveTab();
+    } catch (err) {
+      this.configLoading = false;
+      this.configError = err instanceof Error ? err.message : String(err);
+      if (this.activeTab === 'config') this.renderActiveTab();
+    }
+  }
+
+  private async saveConfig(cfg: ConfigData): Promise<void> {
+    this.configSaving = true;
+    if (this.activeTab === 'config') this.renderActiveTab();
+
+    try {
+      const res = await this.bridge.saveConfig(cfg);
+      this.configRes = res;
+      this.configTab.resetFromServer(res);
+      this.configSaving = false;
+      if (this.activeTab === 'config') this.renderActiveTab();
+      this.toast.show(
+        `配置已保存至 ${res.config_path}，下次 SessionStart 与 /consolidate-memory 立即生效`,
+        'success',
+        4500,
+      );
+      void this.loadOverview();
+    } catch (err) {
+      this.configSaving = false;
+      if (this.activeTab === 'config') this.renderActiveTab();
+      this.toast.show(`保存配置失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5000);
+    }
+  }
+}
+
+const appRoot = document.getElementById('app');
+if (appRoot) {
+  new AgyMemoryApp().start(appRoot);
+}

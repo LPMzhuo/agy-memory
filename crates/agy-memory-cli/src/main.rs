@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use agy_memory_cli::config::Ctx;
 use agy_memory_cli::consolidate::{self, PrepareOpts};
 use agy_memory_cli::hooks::{HookKind, run_hook_stdio};
+use agy_memory_cli::mcp_ui;
 use agy_memory_cli::repo_id::resolve_repo;
 use agy_memory_cli::status;
 use clap::{Parser, Subcommand};
@@ -42,6 +43,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run the MCP App stdio server (memory dashboard UI + app-only tools).
+    McpUi,
 }
 
 #[derive(Subcommand)]
@@ -133,6 +136,13 @@ fn main() -> ExitCode {
                 println!("{}", serde_json::to_string(&info).unwrap_or_default());
             } else {
                 println!("{}", info.repo_id);
+            }
+            return ExitCode::SUCCESS;
+        }
+        Command::McpUi => {
+            if let Err(err) = mcp_ui::run_stdio_server(&ctx) {
+                eprintln!("agy-memory mcp-ui: {err:#}");
+                return ExitCode::FAILURE;
             }
             return ExitCode::SUCCESS;
         }
