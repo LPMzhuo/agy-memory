@@ -17,9 +17,73 @@ pub const ENV_BRAIN_DIRS: &str = "AGY_MEMORY_BRAIN_DIRS";
 pub const ENV_ENGRAM_BIN: &str = "AGY_MEMORY_ENGRAM_BIN";
 /// Engram's own data-dir override (shared with the `engram` binary).
 pub const ENV_ENGRAM_DATA_DIR: &str = "ENGRAM_DATA_DIR";
+/// Env var enabling/disabling Plan B automatic background consolidation (`0`/`false`/`off` disables).
+pub const ENV_AUTO_CONSOLIDATE: &str = "AGY_MEMORY_AUTO_CONSOLIDATE";
+/// Env var overriding the backlog threshold for automatic consolidation (default `5`).
+pub const ENV_AUTO_CONSOLIDATE_MIN_SESSIONS: &str = "AGY_MEMORY_AUTO_CONSOLIDATE_MIN_SESSIONS";
+/// Env var overriding the max hours since last consolidation before triggering (default `24`).
+pub const ENV_AUTO_CONSOLIDATE_MAX_HOURS: &str = "AGY_MEMORY_AUTO_CONSOLIDATE_MAX_HOURS";
+/// Env var overriding the per-repo cooldown window in minutes (default `60`).
+pub const ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: &str = "AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES";
+
+pub const DEFAULT_AUTO_CONSOLIDATE_ENABLED: bool = true;
+pub const DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS: usize = 5;
+pub const DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS: u64 = 24;
+pub const DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: u64 = 60;
+/// Unfinished consolidation runs started within this window suppress auto-triggers.
+pub const IN_FLIGHT_RUN_WINDOW_MINUTES: i64 = 30;
 
 /// Default location of the Engram binary installed by the plugin.
 pub const DEFAULT_ENGRAM_BIN: &str = "/usr/local/bin/engram";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoConsolidateConfig {
+    pub enabled: bool,
+    pub min_sessions: usize,
+    pub max_hours: u64,
+    pub cooldown_minutes: u64,
+}
+
+impl Default for AutoConsolidateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_AUTO_CONSOLIDATE_ENABLED,
+            min_sessions: DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS,
+            max_hours: DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS,
+            cooldown_minutes: DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES,
+        }
+    }
+}
+
+impl AutoConsolidateConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Some(raw) = non_empty_env(ENV_AUTO_CONSOLIDATE) {
+            cfg.enabled = parse_auto_consolidate_enabled(&raw);
+        }
+        if let Some(raw) = non_empty_env(ENV_AUTO_CONSOLIDATE_MIN_SESSIONS)
+            && let Ok(val) = raw.trim().parse::<usize>()
+            && val >= 1
+        {
+            cfg.min_sessions = val;
+        }
+        if let Some(raw) = non_empty_env(ENV_AUTO_CONSOLIDATE_MAX_HOURS)
+            && let Ok(val) = raw.trim().parse::<u64>()
+        {
+            cfg.max_hours = val;
+        }
+        if let Some(raw) = non_empty_env(ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES)
+            && let Ok(val) = raw.trim().parse::<u64>()
+        {
+            cfg.cooldown_minutes = val;
+        }
+        cfg
+    }
+}
+
+pub fn parse_auto_consolidate_enabled(raw: &str) -> bool {
+    !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+}
 
 #[derive(Debug, Clone)]
 pub struct Ctx {
@@ -32,6 +96,8 @@ pub struct Ctx {
     pub engram_data_dir: PathBuf,
     /// Explicit Engram binary override (`None` = auto-detect).
     pub engram_bin_override: Option<PathBuf>,
+    /// Automatic threshold-triggered background consolidation knobs.
+    pub auto_consolidate: AutoConsolidateConfig,
     pub now: DateTime<Utc>,
 }
 
@@ -59,6 +125,7 @@ impl Ctx {
         if let Some(bin) = non_empty_env(ENV_ENGRAM_BIN) {
             ctx.engram_bin_override = Some(expand_tilde(&bin, &home));
         }
+        ctx.auto_consolidate = AutoConsolidateConfig::from_env();
         ctx
     }
 
@@ -73,6 +140,7 @@ impl Ctx {
             ],
             engram_data_dir: home.join(".engram"),
             engram_bin_override: None,
+            auto_consolidate: AutoConsolidateConfig::default(),
             now: Utc::now(),
         }
     }
@@ -168,5 +236,21 @@ mod tests {
         assert_eq!(expand_tilde("$HOME/a", home), PathBuf::from("/home/u/a"));
         assert_eq!(expand_tilde("~", home), PathBuf::from("/home/u"));
         assert_eq!(expand_tilde("/abs", home), PathBuf::from("/abs"));
+    }
+
+    #[test]
+    fn auto_consolidate_config_defaults_and_bool_parsing() {
+        let cfg = AutoConsolidateConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.min_sessions, 5);
+        assert_eq!(cfg.max_hours, 24);
+        assert_eq!(cfg.cooldown_minutes, 60);
+
+        for disabled in ["0", "false", "FALSE", "off", " Off "] {
+            assert!(!parse_auto_consolidate_enabled(disabled), "{disabled:?}");
+        }
+        for enabled in ["1", "true", "on", "yes", "anything"] {
+            assert!(parse_auto_consolidate_enabled(enabled), "{enabled:?}");
+        }
     }
 }

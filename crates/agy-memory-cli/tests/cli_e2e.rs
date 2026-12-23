@@ -56,14 +56,12 @@ impl Env {
         c
     }
 
-    fn run(&self, args: &[&str], stdin: Option<&str>) -> Output {
-        let mut child = self
-            .cmd(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+    fn run_with_env(&self, args: &[&str], stdin: Option<&str>, extra_env: &[(&str, &str)]) -> Output {
+        let mut cmd = self.cmd(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         {
             let mut pipe = child.stdin.take().unwrap();
             if let Some(s) = stdin {
@@ -73,8 +71,12 @@ impl Env {
         child.wait_with_output().unwrap()
     }
 
-    fn json(&self, args: &[&str], stdin: Option<&str>) -> Value {
-        let out = self.run(args, stdin);
+    fn run(&self, args: &[&str], stdin: Option<&str>) -> Output {
+        self.run_with_env(args, stdin, &[])
+    }
+
+    fn json_with_env(&self, args: &[&str], stdin: Option<&str>, extra_env: &[(&str, &str)]) -> Value {
+        let out = self.run_with_env(args, stdin, extra_env);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success(),
@@ -82,6 +84,10 @@ impl Env {
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{args:?}: invalid JSON {stdout:?}: {e}"))
+    }
+
+    fn json(&self, args: &[&str], stdin: Option<&str>) -> Value {
+        self.json_with_env(args, stdin, &[])
     }
 
     fn memory_root(&self) -> PathBuf {
@@ -243,20 +249,132 @@ fn post_tool_use_is_fast() {
 }
 
 #[test]
-fn session_start_backlog_hint() {
+fn session_start_auto_consolidate_triggers_and_guards() {
     let env = Env::new();
     let repo = env.repo.to_str().unwrap();
-    let mut rows = Vec::new();
-    for i in 0..6 {
+    let repo_id = env.repo_id();
+
+    // 1) backlog == 0 never triggers, even with empty summaries & never consolidated.
+    let v0 = env.json(&["hook", "session-start"], Some(&json!({"cwd": repo, "conversationId": "s0"}).to_string()));
+    assert_eq!(v0, json!({}));
+    let st0 = env.json(&["status", "--cwd", repo, "--json"], None);
+    assert_eq!(st0["auto_consolidate_due"], json!(false));
+    assert!(st0["auto_consolidate_reason"].is_null());
+    assert!(st0["last_auto_trigger_at"].is_null());
+
+    // 1b) Single unconsolidated session with never-consolidated repo is due via >24h rule (check via read-only status).
+    env.transcript("s0", &[user("current")], Duration::from_secs(3600));
+    env.transcript("s1", &[user("one")], Duration::from_secs(3600));
+    env.index(&[("s0", repo, ""), ("s1", repo, "")]);
+    let st1 = env.json(&["status", "--cwd", repo, "--json"], None);
+    assert_eq!(st1["auto_consolidate_due"], json!(true));
+    assert!(st1["auto_consolidate_reason"].as_str().unwrap().contains(">24h since last run"), "{st1}");
+
+    // Seed remaining idle sessions up to 6 total (s0 is current -> 5 unconsolidated).
+    let mut rows = vec!["s0".to_string(), "s1".to_string()];
+    for i in 2..6 {
         env.transcript(&format!("s{i}"), &[user("hello")], Duration::from_secs(3600));
         rows.push(format!("s{i}"));
     }
     let row_refs: Vec<(&str, &str, &str)> = rows.iter().map(|r| (r.as_str(), repo, "")).collect();
     env.index(&row_refs);
-    let v = env.json(&["hook", "session-start"], Some(&json!({"cwd": repo, "conversationId": "s0"}).to_string()));
-    let msg = v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
-    assert!(msg.contains("5 conversations"), "{msg}");
+
+    // 2) Subagent session (rootConversationId != conversationId) never triggers & never writes cooldown.
+    let sub = env.json(
+        &["hook", "session-start"],
+        Some(&json!({"cwd": repo, "conversationId": "sub-1", "rootConversationId": "s0"}).to_string()),
+    );
+    assert_eq!(sub, json!({}));
+    assert!(!env.memory_root().join("state.db").exists());
+
+    // 3) AGY_MEMORY_AUTO_CONSOLIDATE=0 disables trigger & never writes cooldown.
+    let dis = env.json_with_env(
+        &["hook", "session-start"],
+        Some(&json!({"cwd": repo, "conversationId": "s0"}).to_string()),
+        &[("AGY_MEMORY_AUTO_CONSOLIDATE", "0")],
+    );
+    assert_eq!(dis, json!({}));
+    assert!(!env.memory_root().join("state.db").exists());
+
+    // 4) status reports due (backlog >= 5) without mutating cooldown.
+    let st_due = env.json(&["status", "--cwd", repo, "--json"], None);
+    assert_eq!(st_due["auto_consolidate_due"], json!(true));
+    assert_eq!(st_due["auto_consolidate_reason"], json!("backlog >= 5"));
+    assert!(st_due["last_auto_trigger_at"].is_null());
+    assert!(!env.memory_root().join("state.db").exists());
+
+    // 5) Main SessionStart with empty summaries + 5 unconsolidated emits <auto-consolidate-due> & records cooldown.
+    let v1 = env.json(
+        &["hook", "session-start"],
+        Some(&json!({"cwd": repo, "conversationId": "s0", "rootConversationId": "s0"}).to_string()),
+    );
+    let msg = v1["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(msg.contains("<auto-consolidate-due>"), "{msg}");
+    assert!(msg.contains("backlog >= 5"), "{msg}");
+    assert!(msg.contains("5 unconsolidated"), "{msg}");
     assert!(msg.contains("demo-repo"), "{msg}");
+    assert!(msg.contains("s0"), "{msg}");
+
+    let conn = Connection::open(env.memory_root().join("state.db")).unwrap();
+    let meta_val: String = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [format!("auto_trigger:{repo_id}")], |r| r.get(0))
+        .unwrap();
+    assert!(!meta_val.is_empty());
+
+    // 6) Immediate second SessionStart on same repo is suppressed by cooldown.
+    let v2 = env.json(&["hook", "session-start"], Some(&json!({"cwd": repo, "conversationId": "s0"}).to_string()));
+    assert_eq!(v2, json!({}));
+    let st_cd = env.json(&["status", "--cwd", repo, "--json"], None);
+    assert_eq!(st_cd["auto_consolidate_due"], json!(false));
+    assert_eq!(st_cd["last_auto_trigger_at"], json!(meta_val));
+
+    // 7) With cooldown=0, an in-flight consolidation_runs row (< 30 min) still suppresses trigger.
+    conn.execute(
+        "INSERT INTO consolidation_runs (run_id, started_at, finished_at, repo_id) VALUES ('run-inflight', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-5 minutes'), NULL, ?1)",
+        [&repo_id],
+    )
+    .unwrap();
+    let v_inf = env.json_with_env(
+        &["hook", "session-start"],
+        Some(&json!({"cwd": repo, "conversationId": "s0"}).to_string()),
+        &[("AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES", "0")],
+    );
+    assert_eq!(v_inf, json!({}));
+
+    // 8) Finish the run recently (< 24h) and reduce backlog to 1 (via AGY_MEMORY_AUTO_CONSOLIDATE_MIN_SESSIONS=10):
+    //    must NOT trigger when last run < 24h.
+    conn.execute(
+        "UPDATE consolidation_runs SET finished_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hours') WHERE run_id = 'run-inflight'",
+        [],
+    )
+    .unwrap();
+    let v_recent = env.json_with_env(
+        &["hook", "session-start"],
+        Some(&json!({"cwd": repo, "conversationId": "s0"}).to_string()),
+        &[
+            ("AGY_MEMORY_AUTO_CONSOLIDATE_MIN_SESSIONS", "10"),
+            ("AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES", "0"),
+        ],
+    );
+    assert_eq!(v_recent, json!({}));
+
+    // 9) Backdate finished_at > 24h ago -> triggers with >24h reason even when backlog < min_sessions!
+    conn.execute(
+        "UPDATE consolidation_runs SET finished_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-26 hours') WHERE run_id = 'run-inflight'",
+        [],
+    )
+    .unwrap();
+    let v_old = env.json_with_env(
+        &["hook", "session-start"],
+        Some(&json!({"cwd": repo, "conversationId": "s0"}).to_string()),
+        &[
+            ("AGY_MEMORY_AUTO_CONSOLIDATE_MIN_SESSIONS", "10"),
+            ("AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES", "0"),
+        ],
+    );
+    let msg_old = v_old["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(msg_old.contains("<auto-consolidate-due>"), "{msg_old}");
+    assert!(msg_old.contains(">24h since last run"), "{msg_old}");
 }
 
 #[test]
@@ -300,9 +418,14 @@ fn full_consolidation_pipeline() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
 
-    // Empty memory: SessionStart stays silent (backlog 3 < 5).
+    // Empty memory + 3 unconsolidated sessions + never consolidated:
+    // SessionStart emits <auto-consolidate-due> on first call, then cooldown suppresses the second.
     let v = env.json(&["hook", "session-start"], Some(&json!({"cwd": repo, "conversationId": "current"}).to_string()));
-    assert_eq!(v, json!({}));
+    let first_msg = v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(first_msg.contains("<auto-consolidate-due>"), "{first_msg}");
+    assert!(first_msg.contains(">24h since last run"), "{first_msg}");
+    let v_cd = env.json(&["hook", "session-start"], Some(&json!({"cwd": repo, "conversationId": "current"}).to_string()));
+    assert_eq!(v_cd, json!({}));
 
     // ---- prepare
     let prep = env.json(
@@ -439,11 +562,12 @@ fn full_consolidation_pipeline() {
         assert_eq!(leaked, 0);
     }
 
-    // SessionStart now injects both layers.
+    // SessionStart now injects both layers (no auto-consolidate trigger since backlog == 0).
     let v = env.json(&["hook", "session-start"], Some(&json!({"cwd": repo, "conversationId": "x"}).to_string()));
     let msg = v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
     assert!(msg.contains("## Global memory summary") && msg.contains("## Project memory summary"));
     assert!(msg.contains("Engram project: demo-repo"));
+    assert!(!msg.contains("<auto-consolidate-due>"), "{msg}");
 
     // ---- second run: nothing new -> no-change short circuit.
     let prep2 = env.json(&["consolidate", "prepare", "--cwd", &repo, "--current-conversation", "current"], None);
@@ -475,9 +599,14 @@ fn full_consolidation_pipeline() {
     assert_eq!(st["global"]["memory_summary"]["exists"], json!(true));
     assert_eq!(st["project"]["memory_summary"]["over_budget"], json!(false));
     assert_eq!(st["last_consolidation"]["repo"]["run_id"], json!(run2));
+    assert_eq!(st["auto_consolidate_due"], json!(false));
+    assert!(st["auto_consolidate_reason"].is_null());
+    assert!(st["last_auto_trigger_at"].is_string());
     let human = env.run(&["status", "--cwd", &repo], None);
     assert!(human.status.success());
-    assert!(String::from_utf8_lossy(&human.stdout).contains(&repo_id));
+    let human_out = String::from_utf8_lossy(&human.stdout);
+    assert!(human_out.contains(&repo_id));
+    assert!(human_out.contains("Auto-consolidate:"));
 }
 
 #[test]

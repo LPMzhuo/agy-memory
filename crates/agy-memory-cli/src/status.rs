@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::config::Ctx;
 use crate::engram::EngramReader;
-use crate::hooks::BACKLOG_WINDOW_DAYS;
+use crate::hooks::{BACKLOG_WINDOW_DAYS, evaluate_auto_consolidate};
 use crate::repo_id::resolve_repo;
 use crate::sessions::count_backlog;
 use crate::state_db::StateDb;
@@ -91,6 +91,9 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         (None, None)
     };
 
+    let unconsolidated = count_backlog(ctx, Some(&repo.repo_id), None, BACKLOG_WINDOW_DAYS);
+    let auto_eval = evaluate_auto_consolidate(ctx, Some(&repo.repo_id), unconsolidated, false);
+
     Ok(json!({
         "repo": repo,
         "memory_root": { "path": paths.root(), "exists": paths.root().is_dir(), "last_commit": git_last_commit(paths.root()) },
@@ -117,9 +120,12 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         },
         "backlog": {
             "window_days": BACKLOG_WINDOW_DAYS,
-            "unconsolidated_sessions": count_backlog(ctx, Some(&repo.repo_id), None, BACKLOG_WINDOW_DAYS),
+            "unconsolidated_sessions": unconsolidated,
         },
         "last_consolidation": { "repo": last_run_repo, "any": last_run_any },
+        "auto_consolidate_due": auto_eval.due,
+        "auto_consolidate_reason": auto_eval.reason,
+        "last_auto_trigger_at": auto_eval.last_auto_trigger_at,
     }))
 }
 
@@ -183,6 +189,15 @@ pub fn render_human(v: &Value) -> String {
             run["engram_synced"],
             run["commit_sha"].as_str().unwrap_or("-")
         ));
+    }
+    let last_trigger = v["last_auto_trigger_at"].as_str().unwrap_or("never");
+    if v["auto_consolidate_due"].as_bool() == Some(true) {
+        out.push(format!(
+            "Auto-consolidate: due ({}, last auto-trigger: {last_trigger})",
+            v["auto_consolidate_reason"].as_str().unwrap_or("threshold met")
+        ));
+    } else {
+        out.push(format!("Auto-consolidate: not due (last auto-trigger: {last_trigger})"));
     }
     out.join("\n")
 }

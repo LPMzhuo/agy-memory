@@ -18,16 +18,17 @@ use codex_memory_core::redact::redact_text;
 use codex_memory_core::storage::truncate_memory_summary;
 use serde_json::{Value, json};
 
-use crate::config::Ctx;
+use crate::config::{Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
 use crate::repo_id::resolve_repo;
 use crate::sessions::count_backlog;
-use crate::state_db::StateDb;
+use crate::state_db::{StateDb, now_rfc3339, parse_utc_timestamp};
 use crate::transcript::uri_to_path;
 
-/// Backlog size from which SessionStart adds a `/consolidate-memory` hint.
+/// Backlog size from which SessionStart triggers auto-consolidation by default.
 pub const BACKLOG_HINT_THRESHOLD: usize = 5;
 pub const BACKLOG_WINDOW_DAYS: i64 = 7;
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
+const HOOK_DB_TIMEOUT_MS: u64 = 500;
 
 /// Read-only Engram MCP tools that PreToolUse auto-approves.
 pub const ENGRAM_READ_TOOLS: &[&str] = &[
@@ -106,12 +107,127 @@ fn read_summary(path: &Path, max_tokens: usize, max_chars: usize) -> Option<Stri
     (!text.is_empty()).then_some(text)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoConsolidateEval {
+    pub due: bool,
+    pub reason: Option<String>,
+    pub unconsolidated_count: usize,
+    pub last_consolidated_at: Option<String>,
+    pub last_auto_trigger_at: Option<String>,
+    pub in_flight: bool,
+    pub in_cooldown: bool,
+}
+
+/// Anti-recursion guard: returns `true` when `rootConversationId` is present/non-empty
+/// and differs from `conversationId`, indicating a subagent session.
+pub fn is_subagent_session(input: &Value) -> bool {
+    let Some(root) = input
+        .get("rootConversationId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let current = input
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    current != Some(root)
+}
+
+/// Evaluate whether automatic threshold-triggered consolidation is due without
+/// mutating `state.db`. Shared between `SessionStart` and `agy-memory status`.
+pub fn evaluate_auto_consolidate(
+    ctx: &Ctx,
+    repo_id: Option<&str>,
+    unconsolidated_count: usize,
+    is_subagent: bool,
+) -> AutoConsolidateEval {
+    if is_subagent {
+        return AutoConsolidateEval {
+            due: false,
+            reason: None,
+            unconsolidated_count,
+            last_consolidated_at: None,
+            last_auto_trigger_at: None,
+            in_flight: false,
+            in_cooldown: false,
+        };
+    }
+
+    let meta_key = StateDb::auto_trigger_meta_key(repo_id);
+    let (last_consolidated_at, in_flight, last_auto_trigger_at) = if ctx.state_db_path().is_file() {
+        match StateDb::open_with_timeout(&ctx.state_db_path(), std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS)) {
+            Ok(db) => {
+                let last_run = db.last_finished_run(repo_id).ok().flatten().and_then(|r| r.finished_at);
+                let in_flight = db
+                    .has_in_flight_run(ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
+                    .unwrap_or(false);
+                let last_trigger = db.get_meta(&meta_key).ok().flatten();
+                (last_run, in_flight, last_trigger)
+            }
+            Err(err) => {
+                eprintln!("agy-memory hook: cannot read state.db for auto-consolidate: {err:#}");
+                (None, false, None)
+            }
+        }
+    } else {
+        (None, false, None)
+    };
+
+    let cfg = &ctx.auto_consolidate;
+    // Cap durations to ~100 years so extreme env overrides can never overflow chrono::Duration.
+    const MAX_HOURS_CAP: u64 = 100 * 365 * 24;
+    const MAX_MINUTES_CAP: u64 = MAX_HOURS_CAP * 60;
+    let cooldown = chrono::Duration::minutes(cfg.cooldown_minutes.min(MAX_MINUTES_CAP) as i64);
+    let in_cooldown = last_auto_trigger_at
+        .as_deref()
+        .and_then(parse_utc_timestamp)
+        .is_some_and(|ts| ctx.now.signed_duration_since(ts) < cooldown);
+
+    let min_sessions = cfg.min_sessions.max(1);
+    let max_age = chrono::Duration::hours(cfg.max_hours.min(MAX_HOURS_CAP) as i64);
+
+    let threshold_reason = if !cfg.enabled || unconsolidated_count == 0 {
+        None
+    } else if unconsolidated_count >= min_sessions {
+        Some(format!("backlog >= {min_sessions}"))
+    } else {
+        match last_consolidated_at.as_deref().and_then(parse_utc_timestamp) {
+            None => Some(format!(">{}h since last run (never consolidated)", cfg.max_hours)),
+            Some(last) if ctx.now.signed_duration_since(last) >= max_age => {
+                Some(format!(">{}h since last run", cfg.max_hours))
+            }
+            Some(_) => None,
+        }
+    };
+
+    let due = threshold_reason.is_some() && !in_flight && !in_cooldown;
+    let reason = if due { threshold_reason } else { None };
+    AutoConsolidateEval {
+        due,
+        reason,
+        unconsolidated_count,
+        last_consolidated_at,
+        last_auto_trigger_at,
+        in_flight,
+        in_cooldown,
+    }
+}
+
 pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     let cwd = payload_cwd(input);
     let repo = cwd.as_deref().map(resolve_repo);
     let repo_id = repo.as_ref().map(|r| r.repo_id.clone());
     let engram_project = repo.as_ref().map(|r| r.engram_project.clone());
-    let current = input.get("conversationId").and_then(Value::as_str);
+    let current = input
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_subagent = is_subagent_session(input);
 
     let global_path = ctx.global_dir().join("memory_summary.md");
     let global = read_summary(&global_path, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_GLOBAL_MAX_CHARS);
@@ -119,10 +235,25 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     let project = project_dir
         .as_ref()
         .and_then(|d| read_summary(&d.join("memory_summary.md"), DEFAULT_PROJECT_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS));
-    let backlog = count_backlog(ctx, repo_id.as_deref(), current, BACKLOG_WINDOW_DAYS);
+    let backlog = if is_subagent || !ctx.auto_consolidate.enabled {
+        0
+    } else {
+        count_backlog(ctx, repo_id.as_deref(), current, BACKLOG_WINDOW_DAYS)
+    };
+    let auto_eval = evaluate_auto_consolidate(ctx, repo_id.as_deref(), backlog, is_subagent);
 
-    if global.is_none() && project.is_none() && backlog < BACKLOG_HINT_THRESHOLD {
+    if global.is_none() && project.is_none() && !auto_eval.due {
         return Ok(json!({}));
+    }
+
+    if auto_eval.due {
+        let meta_key = StateDb::auto_trigger_meta_key(repo_id.as_deref());
+        if let Err(err) =
+            StateDb::open_with_timeout(&ctx.state_db_path(), std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS))
+                .and_then(|db| db.set_meta(&meta_key, &now_rfc3339(ctx.now)))
+        {
+            eprintln!("agy-memory hook: failed to record auto-trigger cooldown: {err:#}");
+        }
     }
 
     let mut msg = String::from("<agy-memory-context>\n");
@@ -150,10 +281,23 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
         msg.push_str(text);
         msg.push('\n');
     }
-    if backlog >= BACKLOG_HINT_THRESHOLD {
+    if auto_eval.due {
+        let reason = auto_eval.reason.as_deref().unwrap_or("threshold met");
+        let cwd_display = cwd
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let conv_display = current.unwrap_or("unknown");
         msg.push_str(&format!(
-            "\nNote: {backlog} conversations from the last {BACKLOG_WINDOW_DAYS} days are not yet consolidated; \
-             suggest `/consolidate-memory` to the user once, when convenient.\n"
+            "\n<auto-consolidate-due>\n\
+             Reason: {reason} ({backlog} unconsolidated session(s) in last {BACKLOG_WINDOW_DAYS} days)\n\
+             Workspace: {cwd_display}\n\
+             Conversation ID: {conv_display}\n\
+             Action: Follow the `Background consolidation` rule — launch one background \
+             `invoke_subagent(TypeName=\"self\", Role=\"Memory Consolidator\", Model=\"Gemini Helium (Low)\")` \
+             to run `consolidate-memory` in background auto mode for this workspace \
+             (passing `--current-conversation {conv_display}`) without blocking the user's prompt.\n\
+             </auto-consolidate-due>\n"
         ));
     }
     msg.push_str("</agy-memory-context>");
@@ -485,29 +629,155 @@ mod tests {
         assert!(!msg.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"));
         assert!(msg.len() < DEFAULT_GLOBAL_MAX_CHARS + DEFAULT_PROJECT_MAX_CHARS + 1500, "len {}", msg.len());
         assert!(!msg.contains("not yet consolidated"));
+        assert!(!msg.contains("<auto-consolidate-due>"));
         assert_eq!(v.as_object().unwrap().len(), 1);
     }
 
-    #[test]
-    fn session_start_backlog_hint_only() {
-        let tmp = TempDir::new().unwrap();
-        let c = ctx(&tmp);
+    fn seed_sessions(c: &Ctx, count: usize) {
         let brain = &c.brain_dirs[0];
-        for i in 0..6 {
+        for i in 0..count {
             let dir = brain.join(format!("conv-{i}/.system_generated/logs"));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("transcript.jsonl"), "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n").unwrap();
         }
+    }
+
+    #[test]
+    fn session_start_auto_consolidate_backlog_threshold_and_cooldown() {
+        let tmp = TempDir::new().unwrap();
+        let c = ctx(&tmp);
+        seed_sessions(&c, 6);
         let mut later = c.clone();
         later.now = c.now + chrono::Duration::seconds(600);
+        // Even with a recent consolidation (< 24h), backlog >= 5 triggers.
+        let repo = resolve_repo(Path::new("/nonexistent/ws"));
+        let db = StateDb::open(&later.state_db_path()).unwrap();
+        db.finish_run("recent-run", &repo.repo_id, 2, 0, None, None, None, later.now - chrono::Duration::hours(1))
+            .unwrap();
+        drop(db);
+
         // conv-0 is the current conversation, leaving exactly 5.
         let input = json!({"workspacePaths": ["file:///nonexistent/ws"], "conversationId": "conv-0"}).to_string();
         let v: Value = serde_json::from_str(&run_hook_on_input(HookKind::SessionStart, &input, &later)).unwrap();
         let msg = v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
-        assert!(msg.contains("5 conversations"), "{msg}");
-        assert!(msg.contains("/consolidate-memory"));
-        // Fresh sessions (< 120 s) do not count.
+        assert!(msg.contains("<auto-consolidate-due>"), "{msg}");
+        assert!(msg.contains("backlog >= 5"), "{msg}");
+        assert!(msg.contains("5 unconsolidated"), "{msg}");
+        assert!(msg.contains("/nonexistent/ws"), "{msg}");
+        assert!(msg.contains("conv-0"), "{msg}");
+        assert!(msg.contains("Memory Consolidator"), "{msg}");
+        assert!(msg.contains("Gemini Helium (Low)"), "{msg}");
+
+        // Immediate second trigger on same repo is suppressed by cooldown.
+        let out2 = run_hook_on_input(HookKind::SessionStart, &input, &later);
+        assert_eq!(out2, "{}");
+
+        // Different repo is NOT suppressed by first repo's cooldown.
+        let other_input = json!({"cwd": "/nonexistent/other-ws", "conversationId": "conv-0"}).to_string();
+        let v_other: Value = serde_json::from_str(&run_hook_on_input(HookKind::SessionStart, &other_input, &later)).unwrap();
+        assert!(v_other["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("<auto-consolidate-due>"));
+
+        // After cooldown (60 min) elapses, original repo triggers again.
+        let mut after_cd = later.clone();
+        after_cd.now = later.now + chrono::Duration::minutes(60);
+        let v_again: Value = serde_json::from_str(&run_hook_on_input(HookKind::SessionStart, &input, &after_cd)).unwrap();
+        assert!(v_again["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("<auto-consolidate-due>"));
+
+        // Fresh sessions (< 120 s) do not count (backlog == 0 never triggers).
         assert_eq!(run_hook_on_input(HookKind::SessionStart, &input, &c), "{}");
+    }
+
+    #[test]
+    fn session_start_auto_consolidate_time_threshold_and_never_run() {
+        let tmp = TempDir::new().unwrap();
+        let c = ctx(&tmp);
+        seed_sessions(&c, 2); // conv-0 (current) + conv-1 (1 unconsolidated)
+        let mut later = c.clone();
+        later.now = c.now + chrono::Duration::seconds(600);
+        let ws = "/nonexistent/time-ws";
+        let repo = resolve_repo(Path::new(ws));
+        let input = json!({"cwd": ws, "conversationId": "conv-0"}).to_string();
+
+        // 1 unconsolidated + never consolidated -> triggers.
+        let v: Value = serde_json::from_str(&run_hook_on_input(HookKind::SessionStart, &input, &later)).unwrap();
+        let msg = v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+        assert!(msg.contains("<auto-consolidate-due>"), "{msg}");
+        assert!(msg.contains(">24h since last run"), "{msg}");
+
+        // Record a recent finished run (< 24h) and advance past cooldown -> must NOT trigger.
+        let mut after_recent = later.clone();
+        after_recent.now = later.now + chrono::Duration::hours(2);
+        let db = StateDb::open(&after_recent.state_db_path()).unwrap();
+        db.finish_run("r1", &repo.repo_id, 1, 0, None, None, None, after_recent.now - chrono::Duration::hours(2))
+            .unwrap();
+        drop(db);
+        assert_eq!(run_hook_on_input(HookKind::SessionStart, &input, &after_recent), "{}");
+
+        // Advance to > 24h after finished run -> triggers with `>24h since last run`.
+        let mut stale = after_recent.clone();
+        stale.now = after_recent.now + chrono::Duration::hours(23);
+        let v_stale: Value = serde_json::from_str(&run_hook_on_input(HookKind::SessionStart, &input, &stale)).unwrap();
+        let msg_stale = v_stale["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+        assert!(msg_stale.contains("<auto-consolidate-due>"), "{msg_stale}");
+        assert!(msg_stale.contains(">24h since last run"), "{msg_stale}");
+    }
+
+    #[test]
+    fn session_start_anti_recursion_disabled_and_in_flight_guards() {
+        let tmp = TempDir::new().unwrap();
+        let c = ctx(&tmp);
+        seed_sessions(&c, 6);
+        let mut later = c.clone();
+        later.now = c.now + chrono::Duration::seconds(600);
+        let ws = "/nonexistent/guard-ws";
+        let repo = resolve_repo(Path::new(ws));
+
+        // 1) Subagent (rootConversationId != conversationId) never triggers and never writes cooldown.
+        let subagent_in = json!({
+            "cwd": ws,
+            "conversationId": "sub-1",
+            "rootConversationId": "conv-0"
+        })
+        .to_string();
+        assert_eq!(run_hook_on_input(HookKind::SessionStart, &subagent_in, &later), "{}");
+        assert!(!later.state_db_path().exists(), "subagent must not touch cooldown DB");
+
+        // 2) Disabled via config never triggers and never writes cooldown.
+        let mut disabled = later.clone();
+        disabled.auto_consolidate.enabled = false;
+        let root_in = json!({
+            "cwd": ws,
+            "conversationId": "conv-0",
+            "rootConversationId": "conv-0"
+        })
+        .to_string();
+        assert_eq!(run_hook_on_input(HookKind::SessionStart, &root_in, &disabled), "{}");
+        assert!(!disabled.state_db_path().exists(), "disabled auto-consolidate must not write cooldown");
+
+        // 3) In-flight consolidation_runs row (< 30 min) suppresses trigger without writing cooldown.
+        let db = StateDb::open(&later.state_db_path()).unwrap();
+        db.start_run("inflight-1", &repo.repo_id, Path::new("/tmp/s"), later.now - chrono::Duration::minutes(10))
+            .unwrap();
+        drop(db);
+        assert_eq!(run_hook_on_input(HookKind::SessionStart, &root_in, &later), "{}");
+        let db = StateDb::open(&later.state_db_path()).unwrap();
+        assert_eq!(db.get_meta(&StateDb::auto_trigger_meta_key(Some(&repo.repo_id))).unwrap(), None);
+        drop(db);
+
+        // 4) Once the in-flight run ages past 30 min, root session (rootConversationId == conversationId) triggers.
+        let mut after_stale = later.clone();
+        after_stale.now = later.now + chrono::Duration::minutes(25);
+        let v: Value = serde_json::from_str(&run_hook_on_input(HookKind::SessionStart, &root_in, &after_stale)).unwrap();
+        assert!(v["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("<auto-consolidate-due>"));
     }
 
     #[test]

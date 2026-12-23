@@ -29,6 +29,14 @@ Two different names identify the current repository:
    - `topic_key` (e.g. `architecture/auth-model`, `convention/test-runner`) for a decision that evolves, so a later save updates the same observation instead of adding a duplicate.
 3. **Save only durable facts**: technical findings and user preferences that will still matter in a later session. Keep secrets, credentials, API keys, `<private>` content, git status, and one-off command output out of Engram.
 
+## Background consolidation
+
+When `<agy-memory-context>` contains an `<auto-consolidate-due>` block — and you are **not** a subagent and the user did **not** explicitly invoke `/consolidate-memory`:
+
+1. Launch **one** background `invoke_subagent` with `TypeName="self"`, `Role="Memory Consolidator"`, `Model="Gemini Helium (Low)"` in parallel with handling the user's request. Instruct it to read and follow the `consolidate-memory` skill in **background auto mode** for the `Workspace` and `Conversation ID` given in `<auto-consolidate-due>` and return only its 1-line summary.
+2. **Never block or wait** on that subagent before answering the user's request.
+3. When it finishes later, do not interrupt the user or announce routine completion unless it reports an error.
+
 ## Response hygiene
 
 Answer in plain prose. Hooks record memory reads silently, so replies carry no memory metadata and no `<citation_entries>` tags.

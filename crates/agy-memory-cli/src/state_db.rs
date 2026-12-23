@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Session status values.
 pub mod status {
@@ -77,6 +77,13 @@ const TABLES: &[(&str, &str)] = &[
             generated_at TEXT,
             run_id TEXT,
             PRIMARY KEY (conversation_id, scope)
+        )",
+    ),
+    (
+        "meta",
+        "CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT
         )",
     ),
 ];
@@ -176,6 +183,23 @@ pub struct StateDb {
 
 pub fn now_rfc3339(now: DateTime<Utc>) -> String {
     now.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Parse an RFC3339 or SQLite UTC (`YYYY-MM-DD HH:MM:SS[.fff]`) timestamp.
+pub fn parse_utc_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(naive.and_utc());
+        }
+    }
+    None
 }
 
 impl StateDb {
@@ -455,10 +479,52 @@ impl StateDb {
     /// Most recent finished run, optionally restricted to a repo.
     pub fn last_finished_run(&self, repo_id: Option<&str>) -> Result<Option<RunRow>> {
         let sql = format!(
-            "{RUN_SELECT} WHERE finished_at IS NOT NULL AND (?1 IS NULL OR repo_id = ?1)
+            "{RUN_SELECT} WHERE finished_at IS NOT NULL AND trim(finished_at) != '' AND (?1 IS NULL OR repo_id = ?1)
              ORDER BY finished_at DESC, rowid DESC LIMIT 1"
         );
         Ok(self.conn.query_row(&sql, [repo_id], run_from_row).optional()?)
+    }
+
+    /// Returns `true` if any unfinished consolidation run (`finished_at IS NULL`)
+    /// was started within `window` of `now`.
+    pub fn has_in_flight_run(&self, now: DateTime<Utc>, window: chrono::Duration) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT started_at FROM consolidation_runs WHERE finished_at IS NULL OR trim(finished_at) = ''")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+        for row in rows {
+            if let Some(started_str) = row?
+                && let Some(started) = parse_utc_timestamp(&started_str)
+                && now.signed_duration_since(started) < window
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // -------------------------------------------------------------------- meta
+
+    /// Metadata key tracking the last auto-consolidation trigger timestamp for a repo.
+    pub fn auto_trigger_meta_key(repo_id: Option<&str>) -> String {
+        format!("auto_trigger:{}", repo_id.unwrap_or("global"))
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     // ---------------------------------------------------------- stage1_outputs
@@ -719,5 +785,47 @@ mod tests {
         assert_eq!(rows[0].raw_memory, "m2");
         db.delete_stage1("c1", "global").unwrap();
         assert!(db.stage1_for_scope("global").unwrap().is_empty());
+    }
+
+    #[test]
+    fn meta_roundtrip_and_auto_trigger_key() {
+        let (_tmp, db) = db();
+        let key = StateDb::auto_trigger_meta_key(Some("demo__12345678"));
+        assert_eq!(key, "auto_trigger:demo__12345678");
+        assert_eq!(StateDb::auto_trigger_meta_key(None), "auto_trigger:global");
+        assert_eq!(db.get_meta(&key).unwrap(), None);
+        db.set_meta(&key, "2026-12-23T09:00:00Z").unwrap();
+        assert_eq!(db.get_meta(&key).unwrap().as_deref(), Some("2026-12-23T09:00:00Z"));
+        db.set_meta(&key, "2026-12-23T10:30:00Z").unwrap();
+        assert_eq!(db.get_meta(&key).unwrap().as_deref(), Some("2026-12-23T10:30:00Z"));
+    }
+
+    #[test]
+    fn in_flight_run_respects_window_and_timestamp_formats() {
+        let (_tmp, db) = db();
+        let now = DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z").unwrap().with_timezone(&Utc);
+        let window = chrono::Duration::minutes(30);
+        assert!(!db.has_in_flight_run(now, window).unwrap());
+
+        // Stale unfinished run (35 min ago) does not block.
+        db.start_run("stale", "r__12345678", Path::new("/s"), now - chrono::Duration::minutes(35)).unwrap();
+        assert!(!db.has_in_flight_run(now, window).unwrap());
+
+        // Recent unfinished run (10 min ago) blocks.
+        db.start_run("active", "r__12345678", Path::new("/s"), now - chrono::Duration::minutes(10)).unwrap();
+        assert!(db.has_in_flight_run(now, window).unwrap());
+
+        // Finishing the run clears the in-flight status.
+        db.finish_run("active", "r__12345678", 1, 0, None, None, None, now).unwrap();
+        assert!(!db.has_in_flight_run(now, window).unwrap());
+
+        // SQLite space-separated UTC datetime format is also recognized.
+        db.conn()
+            .execute(
+                "INSERT INTO consolidation_runs (run_id, started_at, repo_id) VALUES ('sqlfmt', '2026-12-23 09:50:00', 'r__12345678')",
+                [],
+            )
+            .unwrap();
+        assert!(db.has_in_flight_run(now, window).unwrap());
     }
 }
