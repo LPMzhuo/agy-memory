@@ -12,3 +12,4 @@ pub mod state_db;
 pub mod status;
 pub mod transcript;
 pub mod ui_backend;
+pub mod updater;

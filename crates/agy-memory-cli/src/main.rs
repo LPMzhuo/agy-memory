@@ -7,6 +7,7 @@ use agy_memory_cli::hooks::{HookKind, run_hook_stdio};
 use agy_memory_cli::mcp_ui;
 use agy_memory_cli::repo_id::resolve_repo;
 use agy_memory_cli::status;
+use agy_memory_cli::updater;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
@@ -45,6 +46,26 @@ enum Command {
     },
     /// Run the MCP App stdio server (memory dashboard UI + app-only tools).
     McpUi,
+    /// Check for or apply updates for agy-memory and optionally engram.
+    Update {
+        /// Check only without installing.
+        #[arg(long)]
+        check: bool,
+        /// Release channel override: stable | beta.
+        #[arg(long)]
+        channel: Option<String>,
+        /// Also check/update the engram binary (`agy_memory` | `engram` | `all`).
+        #[arg(long, default_value = "agy_memory")]
+        target: String,
+        /// Reinstall even if already up to date.
+        #[arg(long)]
+        force: bool,
+        /// Silent non-blocking background auto-update check (used by SessionStart).
+        #[arg(long)]
+        background: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -75,12 +96,24 @@ enum ConsolidateStep {
         #[arg(long)]
         input: PathBuf,
     },
-    /// Redact + cap handbooks, sync Engram, commit the baseline and advance watermarks.
+    /// Redact + strictly validate handbooks, sync Engram, reset single-commit baseline and advance watermarks.
     Finalize {
         #[arg(long)]
         run_id: String,
         #[arg(long)]
         no_engram_sync: bool,
+    },
+    /// Strictly validate Phase 2 handbooks without committing or restoring (for agent self-check).
+    Validate {
+        #[arg(long)]
+        run_id: String,
+    },
+    /// Abort an active consolidation run, restore the last valid baseline, and release its lease.
+    Fail {
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -146,6 +179,31 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        Command::Update { check, channel, target, force, background, json: _ } => {
+            if background {
+                updater::run_background_update(&ctx);
+                return ExitCode::SUCCESS;
+            }
+            let target_norm = target.trim().to_ascii_lowercase();
+            let res = if check {
+                let include_engram = matches!(target_norm.as_str(), "engram" | "all");
+                updater::check_updates(&ctx, channel.as_deref(), include_engram)
+                    .and_then(|r| Ok(serde_json::to_value(r)?))
+            } else if target_norm == "engram" {
+                updater::apply_engram_update(&ctx, force).and_then(|r| Ok(serde_json::to_value(r)?))
+            } else if target_norm == "all" {
+                let r1 = updater::apply_agy_memory_update(&ctx, channel.as_deref(), force);
+                let r2 = updater::apply_engram_update(&ctx, force);
+                match (r1, r2) {
+                    (Ok(a), Ok(e)) => Ok(json!({ "agy_memory": a, "engram": e })),
+                    (Err(err), _) | (_, Err(err)) => Err(err),
+                }
+            } else {
+                updater::apply_agy_memory_update(&ctx, channel.as_deref(), force)
+                    .and_then(|r| Ok(serde_json::to_value(r)?))
+            };
+            ("update", res)
+        }
         Command::Consolidate { step } => match step {
             ConsolidateStep::Prepare { cwd, days, limit, current_conversation, include_subagents, all_repos } => {
                 let opts = PrepareOpts {
@@ -160,6 +218,12 @@ fn main() -> ExitCode {
             }
             ConsolidateStep::ApplyPhase1 { run_id, input } => {
                 ("consolidate apply-phase1", consolidate::apply_phase1(&ctx, &run_id, &input))
+            }
+            ConsolidateStep::Validate { run_id } => {
+                ("consolidate validate", consolidate::validate(&ctx, &run_id))
+            }
+            ConsolidateStep::Fail { run_id, reason } => {
+                ("consolidate fail", consolidate::fail(&ctx, &run_id, &reason))
             }
             ConsolidateStep::Finalize { run_id, no_engram_sync } => {
                 ("consolidate finalize", consolidate::finalize(&ctx, &run_id, no_engram_sync))

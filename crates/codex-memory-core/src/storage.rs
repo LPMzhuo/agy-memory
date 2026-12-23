@@ -25,6 +25,14 @@ const SHORT_HASH_ALPHABET: &[u8; 62] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const TRUNCATION_NOTICE: &str = "\n[... truncated to fit budget ...]\n";
 
+/// Required level-2 headings for strict `memory_summary.md` validation (mirrors Codex V2).
+pub const REQUIRED_SUMMARY_HEADINGS: &[&str] = &[
+    "## User Profile",
+    "## User preferences",
+    "## General Tips",
+    "## What's in Memory",
+];
+
 /// Logical memory layer inside `~/.agy-memory/`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MemoryScope {
@@ -113,7 +121,9 @@ impl MemoryPaths {
 
         let gitignore_path = self.root.join(".gitignore");
         if !gitignore_path.exists() {
-            let default_ignore = format!("state.db*\n{STAGING_SUBDIR}/\n{WORKSPACE_DIFF_FILENAME}\nconfig.json\nconfig.json.tmp\n");
+            let default_ignore = format!(
+                "state.db*\n{STAGING_SUBDIR}/\n{WORKSPACE_DIFF_FILENAME}\nconfig.json\nconfig.json.tmp\nupdate-state.json*\nupdate.lock\n*.lock\n"
+            );
             fs::write(&gitignore_path, default_ignore)
                 .map_err(|e| CoreError::io(&gitignore_path, e))?;
         }
@@ -308,6 +318,39 @@ pub fn validate_memory_summary(summary: &str) -> Result<(), CoreError> {
     }
 }
 
+/// Strict consolidation artifact check: exact `v1` line 1, all 4 required Markdown
+/// headings, and strict token/char budget compliance (never silently truncates).
+pub fn validate_memory_summary_strict(
+    summary: &str,
+    max_tokens: usize,
+    max_chars: usize,
+) -> Result<(), CoreError> {
+    validate_memory_summary(summary)?;
+
+    let mut missing = Vec::new();
+    for heading in REQUIRED_SUMMARY_HEADINGS {
+        if !summary.lines().any(|line| line.trim() == *heading) {
+            missing.push(*heading);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "memory_summary.md missing required heading(s): {}",
+            missing.join(", ")
+        )));
+    }
+
+    let chars = summary.chars().count();
+    let tokens = estimate_tokens(summary);
+    if chars > max_chars || tokens > max_tokens {
+        return Err(CoreError::Validation(format!(
+            "memory_summary.md exceeds budget: {chars} chars (max {max_chars}), ~{tokens} tokens (max {max_tokens})"
+        )));
+    }
+
+    Ok(())
+}
+
 fn render_rollout_summary(memory: &Stage1Record) -> String {
     let mut body = String::new();
     let _ = writeln!(body, "thread_id: {}", memory.thread_id);
@@ -426,6 +469,7 @@ mod tests {
             git_branch: Some("main".to_string()),
             usage_count: 1,
             last_usage: None,
+            pinned: false,
         }
     }
 
@@ -514,5 +558,32 @@ mod tests {
         assert!(validate_memory_summary("v1\n\n## User Profile\n").is_ok());
         assert!(validate_memory_summary("v2\n\n## User Profile\n").is_err());
         assert!(validate_memory_summary("").is_err());
+    }
+
+    #[test]
+    fn validate_memory_summary_strict_checks_headings_and_budgets() {
+        let valid = "v1\n\n## User Profile\nML engineer.\n\n## User preferences\n- Concise.\n\n## General Tips\n- Use rg.\n\n## What's in Memory\n- None yet.\n";
+        assert!(validate_memory_summary_strict(valid, 1000, 3500).is_ok());
+
+        let missing_heading = "v1\n\n## User Profile\nHi.\n\n## General Tips\n- Tip.\n";
+        let err = validate_memory_summary_strict(missing_heading, 1000, 3500).unwrap_err();
+        assert!(err.to_string().contains("## User preferences"));
+        assert!(err.to_string().contains("## What's in Memory"));
+
+        let over_chars = format!("{valid}{}", "x".repeat(400));
+        let err_budget = validate_memory_summary_strict(&over_chars, 1000, 200).unwrap_err();
+        assert!(err_budget.to_string().contains("exceeds budget"));
+        assert!(err_budget.to_string().contains("max 200"));
+    }
+
+    #[test]
+    fn gitignore_includes_update_and_lock_files() {
+        let dir = TempDir::new().unwrap();
+        let paths = MemoryPaths::new(dir.path().join(".agy-memory"));
+        paths.ensure_root_layout().unwrap();
+        let ignore = fs::read_to_string(paths.root().join(".gitignore")).unwrap();
+        assert!(ignore.contains("update-state.json*"));
+        assert!(ignore.contains("update.lock"));
+        assert!(ignore.contains("*.lock"));
     }
 }

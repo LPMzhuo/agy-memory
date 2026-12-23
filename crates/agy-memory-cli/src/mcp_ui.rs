@@ -2,13 +2,14 @@
 //!
 //! Serves the single-file MCP App resource (`ui://agy-memory/app.html`),
 //! registers the left-sidebar `global` entrypoint `open_memory_dashboard`
-//! ("记忆"), and exposes all 9 app-only (`visibility: ["app"]`) tools.
+//! ("记忆"), and exposes all 11 app-only (`visibility: ["app"]`) tools.
 //!
 //! Protocol notes:
 //! - Standard MCP stdio uses newline-delimited JSON on stdin/stdout.
 //! - Content-Length header framing is also accepted gracefully and replied to in kind.
 //! - All diagnostics go strictly to stderr so stdout carries only JSON-RPC frames.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -31,20 +32,20 @@ pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const EMBEDDED_UI_HTML: &str = include_str!("../../../ui/dist/index.html");
 
 /// Load the UI HTML from `AGY_MEMORY_UI_HTML` (dev hot-reload) if set and readable,
-/// otherwise return the embedded single-file bundle.
-pub fn load_ui_html() -> String {
+/// otherwise return the embedded single-file bundle without copying.
+pub fn load_ui_html() -> Cow<'static, str> {
     if let Ok(path) = std::env::var(ENV_UI_HTML) {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
             match fs::read_to_string(PathBuf::from(trimmed)) {
-                Ok(html) => return html,
+                Ok(html) => return Cow::Owned(html),
                 Err(err) => {
                     eprintln!("agy-memory mcp-ui: failed to read {ENV_UI_HTML}={trimmed:?}: {err}; using embedded HTML");
                 }
             }
         }
     }
-    EMBEDDED_UI_HTML.to_string()
+    Cow::Borrowed(EMBEDDED_UI_HTML)
 }
 
 fn app_only_meta() -> Value {
@@ -165,15 +166,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_mutate_handbook",
-            "description": "Delete a rollout summary file (with optional paired Engram soft-delete) or safely forward-revert handbooks to a git commit.",
+            "description": "Delete a rollout summary file (with optional paired Engram soft-delete); stale handbook references are cleaned up on next consolidation.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["delete_rollout", "revert_to_commit"] },
+                    "action": { "type": "string", "enum": ["delete_rollout"] },
                     "rel_path": { "type": "string" },
-                    "also_soft_delete_engram": { "type": "boolean" },
-                    "commit_sha": { "type": "string" }
+                    "also_soft_delete_engram": { "type": "boolean" }
                 },
                 "additionalProperties": false
             },
@@ -213,9 +213,45 @@ fn tool_definitions() -> Value {
                                 "properties": {
                                     "model": { "type": "string" }
                                 }
+                            },
+                            "update": {
+                                "type": "object",
+                                "properties": {
+                                    "auto_enabled": { "type": "boolean" },
+                                    "channel": { "type": "string", "enum": ["stable", "beta"] },
+                                    "check_interval_hours": { "type": "integer", "minimum": 1 }
+                                }
                             }
                         }
                     }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_check_update",
+            "description": "Check latest GitHub Releases for agy-memory and optionally engram.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "enum": ["stable", "beta"] },
+                    "include_engram": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_apply_update",
+            "description": "Download, SHA-256 verify, smoke-check, and atomically update agy-memory or engram with rollback on failure.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string", "enum": ["agy_memory", "engram"] },
+                    "channel": { "type": "string", "enum": ["stable", "beta"] },
+                    "force": { "type": "boolean" }
                 },
                 "additionalProperties": false
             },
@@ -268,13 +304,19 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
     live_ctx.now = chrono::Utc::now();
 
     match name {
-        "open_memory_dashboard" => match ui_backend::get_overview(&live_ctx) {
-            Ok(overview) => {
+        "open_memory_dashboard" => match ui_backend::get_dashboard_init(&live_ctx) {
+            Ok((overview, initial_memories)) => {
                 let text = format!(
                     "已打开记忆管理面板（当前 {} 条有效记忆，{} 条回收站，累计精确召回 {} 次）。",
                     overview.active_memories, overview.deleted_memories, overview.total_exact_recalls
                 );
-                Ok(tool_ok(text, json!({ "overview": overview })))
+                Ok(tool_ok(
+                    text,
+                    json!({
+                        "overview": overview,
+                        "initial_memories": initial_memories,
+                    }),
+                ))
             }
             Err(err) => Ok(tool_err(format!("{err:#}"))),
         },
@@ -334,10 +376,10 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
             match ui_backend::get_handbooks(&live_ctx, scope) {
                 Ok(resp) => {
                     let text = format!(
-                        "已加载 {} 手册（{} 个 rollout 摘要，{} 条 Git 记录）。",
+                        "已加载 {} 手册（{} 个 rollout 摘要，{} 条整理运行记录）。",
                         resp.selected_scope,
                         resp.rollouts.len(),
-                        resp.commits.len()
+                        resp.runs.len()
                     );
                     Ok(tool_ok(text, serde_json::to_value(resp).unwrap_or_else(|_| json!({}))))
                 }
@@ -387,6 +429,38 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
             };
             match ui_backend::save_config(&live_ctx, &cfg) {
                 Ok(structured) => Ok(tool_ok("配置已保存并立即生效。", structured)),
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_check_update" => {
+            let channel = args.get("channel").and_then(Value::as_str);
+            let include_engram = args.get("include_engram").and_then(Value::as_bool).unwrap_or(true);
+            match ui_backend::check_update(&live_ctx, channel, include_engram) {
+                Ok(res) => {
+                    let msg = if res.agy_memory.update_available {
+                        format!(
+                            "发现 agy-memory 新版本 {}",
+                            res.agy_memory.latest_tag.as_deref().unwrap_or("")
+                        )
+                    } else {
+                        format!(
+                            "agy-memory 当前已是最新 v{}",
+                            res.agy_memory.current_version.as_deref().unwrap_or("?")
+                        )
+                    };
+                    Ok(tool_ok(msg, serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+                }
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_apply_update" => {
+            let Some(target) = args.get("target").and_then(Value::as_str) else {
+                return Ok(tool_err("ui_apply_update requires string `target`"));
+            };
+            let channel = args.get("channel").and_then(Value::as_str);
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            match ui_backend::apply_update(&live_ctx, target, channel, force) {
+                Ok(res) => Ok(tool_ok(res.message.clone(), serde_json::to_value(res).unwrap_or_else(|_| json!({})))),
                 Err(err) => Ok(tool_err(format!("{err:#}"))),
             }
         }
@@ -458,7 +532,7 @@ pub fn handle_jsonrpc_message(ctx: &Ctx, msg: &Value) -> Option<Value> {
                         {
                             "uri": UI_RESOURCE_URI,
                             "mimeType": UI_RESOURCE_MIME,
-                            "text": html,
+                            "text": html.as_ref(),
                             "_meta": {
                                 "ui": { "prefersBorder": false }
                             }
@@ -609,10 +683,10 @@ mod tests {
         assert_eq!(content["mimeType"], UI_RESOURCE_MIME);
         assert!(!content["text"].as_str().unwrap().is_empty());
 
-        // Tools list: open_memory_dashboard + 9 app-only ui_* tools.
+        // Tools list: open_memory_dashboard + 11 app-only ui_* tools.
         let tlist = handle_jsonrpc_message(&ctx, &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})).unwrap();
         let tools = tlist["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 12);
 
         let open = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
         assert_eq!(open["_meta"]["ui"]["resourceUri"], UI_RESOURCE_URI);
@@ -622,7 +696,7 @@ mod tests {
         );
 
         let app_tools: Vec<&Value> = tools.iter().filter(|t| t["name"].as_str().unwrap().starts_with("ui_")).collect();
-        assert_eq!(app_tools.len(), 9);
+        assert_eq!(app_tools.len(), 11);
         for t in app_tools {
             assert_eq!(t["_meta"]["ui"]["visibility"], json!(["app"]), "{}", t["name"]);
         }

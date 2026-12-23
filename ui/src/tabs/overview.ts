@@ -83,6 +83,8 @@ export class OverviewTabView {
   private trashBtn: HTMLButtonElement | null = null;
   private callbacks: OverviewTabCallbacks;
   private currentItems: MemoryListItem[] = [];
+  private lastKpiOverview: OverviewData | null | undefined = undefined;
+  private lastKpiProject = '';
 
   constructor(callbacks: OverviewTabCallbacks) {
     this.callbacks = callbacks;
@@ -90,6 +92,8 @@ export class OverviewTabView {
 
   mount(container: HTMLElement, vm: OverviewViewModel): void {
     this.container = container;
+    this.lastKpiOverview = undefined;
+    this.lastKpiProject = '';
     this.container.innerHTML = `
       <div data-ov-kpi></div>
       <div class="toolbar" data-ov-toolbar>
@@ -185,6 +189,11 @@ export class OverviewTabView {
 
   private renderKpis(vm: OverviewViewModel): void {
     if (!this.kpiEl) return;
+    if (this.lastKpiOverview === vm.overview && this.lastKpiProject === vm.filter.project) {
+      return;
+    }
+    this.lastKpiOverview = vm.overview;
+    this.lastKpiProject = vm.filter.project;
     const ov = vm.overview;
     if (!ov) {
       this.kpiEl.innerHTML = `

@@ -4,6 +4,9 @@
 //! decoupled from `codex-git-utils` and `tokio` via standard `git` CLI invocations.
 
 use crate::error::CoreError;
+use crate::prompts::TokenBudgets;
+use crate::storage::validate_memory_summary_strict;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +17,8 @@ pub const WORKSPACE_DIFF_FILENAME: &str = "phase2_workspace_diff.md";
 /// Maximum UTF-8 bytes of unified diff written into `phase2_workspace_diff.md`.
 pub const WORKSPACE_DIFF_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-const DEFAULT_GITIGNORE: &str = "state.db*\n.staging/\nphase2_workspace_diff.md\nconfig.json\nconfig.json.tmp\n";
+const DEFAULT_GITIGNORE: &str =
+    "state.db*\n.staging/\nphase2_workspace_diff.md\nconfig.json\nconfig.json.tmp\nupdate-state.json*\nupdate.lock\n*.lock\n";
 
 /// File change status relative to the previous memory git baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +255,231 @@ pub fn commit_baseline(root: &Path, message: &str) -> Result<Option<String>, Cor
 
     run_git(root, &["commit", "-m", message])?;
     current_head_sha(root)
+}
+
+/// Replaces `root/.git` with a brand-new single-commit baseline (Codex forgetting guarantee)
+/// so deleted memories and redacted secrets cannot linger in unreachable or old git objects.
+pub fn reset_git_repository(root: &Path, message: &str) -> Result<Option<String>, CoreError> {
+    if !root.exists() {
+        return Err(CoreError::InvalidPath(format!(
+            "memory workspace does not exist: {}",
+            root.display()
+        )));
+    }
+    if root == Path::new("/") || root.parent().is_none() {
+        return Err(CoreError::InvalidPath(format!(
+            "refusing to reset git repository at root path: {}",
+            root.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(root).map_err(|e| CoreError::io(root, e))?;
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::InvalidPath(format!(
+            "memory workspace cannot be a symbolic link: {}",
+            root.display()
+        )));
+    }
+
+    remove_workspace_diff(root)?;
+    remove_memory_symlinks(root)?;
+
+    let dot_git = root.join(".git");
+    if dot_git.exists() || fs::symlink_metadata(&dot_git).is_ok() {
+        if dot_git.is_dir() {
+            fs::remove_dir_all(&dot_git).map_err(|e| CoreError::io(&dot_git, e))?;
+        } else {
+            fs::remove_file(&dot_git).map_err(|e| CoreError::io(&dot_git, e))?;
+        }
+    }
+
+    let gitignore_path = root.join(".gitignore");
+    if !gitignore_path.exists() {
+        fs::write(&gitignore_path, DEFAULT_GITIGNORE)
+            .map_err(|e| CoreError::io(&gitignore_path, e))?;
+    }
+
+    run_git(root, &["init", "-b", "main"])?;
+    run_git(root, &["config", "user.name", "agy-memory"])?;
+    run_git(root, &["config", "user.email", "agy-memory@local"])?;
+    run_git(root, &["config", "core.quotepath", "false"])?;
+    run_git(root, &["add", "-A"])?;
+
+    let staged_clean = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--cached", "--quiet"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .map_err(CoreError::io_plain)?;
+
+    if staged_clean.success() {
+        run_git(root, &["commit", "--allow-empty", "-m", message])?;
+    } else {
+        run_git(root, &["commit", "-m", message])?;
+    }
+    current_head_sha(root)
+}
+
+/// Restores `global/` and `projects/` to the last committed baseline, removing any
+/// untracked non-ignored files inside those trees without touching gitignored state files.
+pub fn restore_git_baseline(root: &Path) -> Result<(), CoreError> {
+    if !is_own_valid_git_repo(root) || current_head_sha(root)?.is_none() {
+        return Ok(());
+    }
+    remove_workspace_diff(root)?;
+    remove_memory_symlinks(root)?;
+
+    for dir_name in ["global", "projects"] {
+        let tracked_exists = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-tree", "--name-only", "HEAD", "--", dir_name])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(CoreError::io_plain)?;
+        let has_tracked = tracked_exists.status.success()
+            && !String::from_utf8_lossy(&tracked_exists.stdout).trim().is_empty();
+        if has_tracked {
+            run_git(root, &["checkout", "HEAD", "--", dir_name])?;
+        }
+        if root.join(dir_name).exists() {
+            run_git(root, &["clean", "-fd", "--", dir_name])?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether a workspace-relative path is allowed to be modified by Phase 2.
+fn is_whitelisted_handbook_path(rel_path: &str) -> Option<Option<String>> {
+    if rel_path == ".gitignore" {
+        return Some(None);
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    match parts.as_slice() {
+        ["global", name] if matches!(*name, "memory_summary.md" | "MEMORY.md" | "raw_memories.md") => {
+            Some(Some("global".to_string()))
+        }
+        ["global", "rollout_summaries", name] if name.ends_with(".md") => {
+            Some(Some("global".to_string()))
+        }
+        ["projects", scope, name]
+            if !scope.is_empty()
+                && *scope != "."
+                && *scope != ".."
+                && matches!(*name, "memory_summary.md" | "MEMORY.md" | "raw_memories.md") =>
+        {
+            Some(Some((*scope).to_string()))
+        }
+        ["projects", scope, "rollout_summaries", name]
+            if !scope.is_empty() && *scope != "." && *scope != ".." && name.ends_with(".md") =>
+        {
+            Some(Some((*scope).to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Strictly validates the consolidated workspace before baseline reset:
+/// 1. Rejects (after removing) any symbolic links inside `root`.
+/// 2. Rejects any changed path outside the dual-layer handbook whitelist (blocks `skills/`, stray files).
+/// 3. For every active scope, requires `MEMORY.md` to exist and be non-empty when the scope has
+///    summary/handbook content, and validates `memory_summary.md` against `v1`, all 4 headings,
+///    and exact token/char budgets (never silently truncates).
+pub fn validate_consolidation_workspace(
+    root: &Path,
+    repo_id: &str,
+    budgets: TokenBudgets,
+    extra_scopes: &[String],
+) -> Result<(), CoreError> {
+    let removed_symlinks = remove_memory_symlinks(root)?;
+    if removed_symlinks > 0 {
+        return Err(CoreError::Validation(format!(
+            "removed {removed_symlinks} disallowed symbolic link(s) from memory workspace"
+        )));
+    }
+
+    let diff = compute_workspace_diff(root)?;
+    let mut errors = Vec::new();
+    let mut scopes: BTreeSet<String> = BTreeSet::new();
+    scopes.insert("global".to_string());
+    if !repo_id.trim().is_empty() {
+        scopes.insert(repo_id.to_string());
+    }
+    for s in extra_scopes {
+        if !s.trim().is_empty() {
+            scopes.insert(s.to_string());
+        }
+    }
+
+    let mut scope_has_doc_changes: BTreeSet<String> = BTreeSet::new();
+    for change in &diff.changes {
+        match is_whitelisted_handbook_path(&change.path) {
+            Some(Some(scope)) => {
+                scopes.insert(scope.clone());
+                if change.status != ChangeStatus::Deleted
+                    && (change.path.ends_with("/MEMORY.md")
+                        || change.path.ends_with("/memory_summary.md")
+                        || change.path.ends_with("/raw_memories.md"))
+                {
+                    scope_has_doc_changes.insert(scope);
+                }
+            }
+            Some(None) => {}
+            None => {
+                errors.push(format!(
+                    "disallowed path modified outside handbook whitelist: {} ({})",
+                    change.path,
+                    change.status.label()
+                ));
+            }
+        }
+    }
+
+    for scope in scopes {
+        let scope_dir = if scope == "global" {
+            root.join("global")
+        } else {
+            root.join("projects").join(&scope)
+        };
+        let summary_path = scope_dir.join("memory_summary.md");
+        let memory_path = scope_dir.join("MEMORY.md");
+        let raw_path = scope_dir.join("raw_memories.md");
+        let must_exist = scope_has_doc_changes.contains(&scope)
+            || summary_path.exists()
+            || memory_path.exists();
+        if !must_exist && !raw_path.exists() {
+            continue;
+        }
+        if !must_exist {
+            continue;
+        }
+
+        match fs::read_to_string(&memory_path) {
+            Ok(mem) if !mem.trim().is_empty() => {}
+            Ok(_) => errors.push(format!("{scope}/MEMORY.md must be non-empty")),
+            Err(_) => errors.push(format!("{scope}/MEMORY.md is missing")),
+        }
+
+        match fs::read_to_string(&summary_path) {
+            Ok(summary) => {
+                let (max_tokens, max_chars) = if scope == "global" {
+                    (budgets.global_max_tokens, budgets.global_max_chars)
+                } else {
+                    (budgets.project_max_tokens, budgets.project_max_chars)
+                };
+                if let Err(err) = validate_memory_summary_strict(&summary, max_tokens, max_chars) {
+                    errors.push(format!("{scope}: {err}"));
+                }
+            }
+            Err(_) => errors.push(format!("{scope}/memory_summary.md is missing")),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(CoreError::Validation(errors.join("; ")))
+    }
 }
 
 /// Returns the current `HEAD` commit SHA, or `None` if the repo has no commits yet.
@@ -537,5 +766,71 @@ mod tests {
         let _ = commit_baseline(&root, "chore(memory): test symlink removal").unwrap();
         assert!(!root.join("link.md").exists());
         assert!(root.join("real.md").exists());
+    }
+
+    #[test]
+    fn reset_git_repository_keeps_single_commit_and_erases_deleted_history() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        ensure_git_repo(&root).unwrap();
+        fs::create_dir_all(root.join("global")).unwrap();
+        fs::write(root.join("global/secret.md"), "TOP_SECRET_HISTORICAL_TOKEN_XYZ\n").unwrap();
+        let c1 = commit_baseline(&root, "add secret").unwrap().unwrap();
+        fs::remove_file(root.join("global/secret.md")).unwrap();
+        fs::write(root.join("global/keep.md"), "kept content\n").unwrap();
+
+        let c2 = reset_git_repository(&root, "single baseline").unwrap().unwrap();
+        assert_ne!(c1, c2);
+
+        let count = run_git(&root, &["rev-list", "--count", "HEAD"]).unwrap();
+        assert_eq!(count.trim(), "1");
+        let log_all = run_git(&root, &["log", "--all", "-p"]).unwrap();
+        assert!(!log_all.contains("TOP_SECRET_HISTORICAL_TOKEN_XYZ"));
+        assert!(log_all.contains("kept content"));
+    }
+
+    #[test]
+    fn validate_consolidation_workspace_and_restore_baseline() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        ensure_git_repo(&root).unwrap();
+
+        let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- Item\n";
+        fs::create_dir_all(root.join("global")).unwrap();
+        fs::write(root.join("global/memory_summary.md"), valid_summary).unwrap();
+        fs::write(root.join("global/MEMORY.md"), "# Global\n- ok\n").unwrap();
+        commit_baseline(&root, "valid baseline").unwrap().unwrap();
+
+        // Valid baseline passes.
+        assert!(
+            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+                .is_ok()
+        );
+
+        // Corrupt summary + disallowed skills/ file fail strict validation.
+        fs::write(root.join("global/memory_summary.md"), "v1\n- truncated").unwrap();
+        fs::create_dir_all(root.join("skills/bad")).unwrap();
+        fs::write(root.join("skills/bad/SKILL.md"), "nope").unwrap();
+        let err =
+            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("skills/bad/SKILL.md"), "{err}");
+        assert!(err.contains("missing required heading"), "{err}");
+
+        // Restore baseline rolls back global/memory_summary.md while leaving state.db untouched.
+        fs::write(root.join("state.db"), "db-bytes").unwrap();
+        restore_git_baseline(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("global/memory_summary.md")).unwrap(),
+            valid_summary
+        );
+        assert_eq!(fs::read_to_string(root.join("state.db")).unwrap(), "db-bytes");
+        // Clean up disallowed skills/ dir manually in test since restore targets global/ & projects/.
+        fs::remove_dir_all(root.join("skills")).unwrap();
+        assert!(
+            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+                .is_ok()
+        );
     }
 }

@@ -12,7 +12,7 @@
 //! (`workspace_uris`, `parent_conversation_id`), opened read-only, with a
 //! fallback heuristic over absolute paths seen in tool-call arguments.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -26,16 +26,25 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::repo_id::{find_git_root, resolve_repo};
-use crate::state_db::SessionRow;
+use crate::state_db::{SessionRow, parse_utc_timestamp};
 
 /// Sessions modified more recently than this are considered still active.
 pub const MIN_IDLE_SECS: f64 = 120.0;
-const USER_MAX_CHARS: usize = 4000;
-const ASSISTANT_MAX_CHARS: usize = 3000;
-const TOOL_ERROR_MAX_CHARS: usize = 500;
-const CHECKPOINT_MAX_CHARS: usize = 3000;
+/// Default character budget for a rendered Phase 1 session transcript (~35k tokens).
+pub const DEFAULT_PHASE1_MAX_CHARS: usize = 120_000;
+/// Max characters retained for a single successful tool output (~2k tokens, matching Codex).
+pub const TOOL_OUTPUT_MAX_CHARS: usize = 8_000;
+/// Max characters for any single rendered evidence row (matching Codex `MAX_ROW_BYTES`).
+pub const MAX_ROW_CHARS: usize = 10_000;
+/// Skip pathological JSONL lines exceeding 1 MiB.
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+const USER_MAX_CHARS: usize = 8_000;
+const ASSISTANT_MAX_CHARS: usize = 6_000;
+const TOOL_ERROR_MAX_CHARS: usize = 4_000;
+const CHECKPOINT_MAX_CHARS: usize = 6_000;
 const TOOL_ARG_MAX_CHARS: usize = 160;
 const MAX_TOOLS_PER_STEP: usize = 6;
+const OMITTED_MARKER: &str = "[... response items omitted ...]";
 /// Orchestration/bookkeeping tools that carry no durable signal.
 const NOISE_TOOLS: &[&str] = &[
     "update_focus",
@@ -301,8 +310,15 @@ pub fn is_eligible(
     match state {
         None => true,
         Some(row) => {
-            row.consolidated_at.is_none()
-                || row.last_mtime.is_none_or(|last| file.mtime > last + 0.5)
+            let mtime_advanced = row.last_mtime.is_none_or(|last| file.mtime > last + 0.5);
+            if let Some(retry_str) = row.retry_after.as_deref()
+                && let Some(retry_at) = parse_utc_timestamp(retry_str)
+                && retry_at > opts.now
+                && !mtime_advanced
+            {
+                return false;
+            }
+            row.consolidated_at.is_none() || mtime_advanced
         }
     }
 }
@@ -362,22 +378,36 @@ pub fn infer_workspace_from_paths(paths: &[PathBuf], ignore: &[PathBuf], home: &
 
 // ---------------------------------------------------------------- parsing
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Codex V2-style evidence provenance tiers, ordered highest to lowest priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EntryRole {
-    User,
-    Assistant,
+pub enum EvidenceTier {
+    Human,
+    Final,
+    OtherAgent,
+    Commentary,
     ToolError,
-    Checkpoint,
+    Tool,
 }
 
-impl EntryRole {
+impl EvidenceTier {
+    pub const ALL_BY_PRIORITY: [EvidenceTier; 6] = [
+        EvidenceTier::Human,
+        EvidenceTier::Final,
+        EvidenceTier::OtherAgent,
+        EvidenceTier::Commentary,
+        EvidenceTier::ToolError,
+        EvidenceTier::Tool,
+    ];
+
     fn label(self) -> &'static str {
         match self {
-            EntryRole::User => "USER",
-            EntryRole::Assistant => "ASSISTANT",
-            EntryRole::ToolError => "TOOL_ERROR",
-            EntryRole::Checkpoint => "CHECKPOINT",
+            EvidenceTier::Human => "human user",
+            EvidenceTier::Final => "assistant final",
+            EvidenceTier::OtherAgent => "other agent",
+            EvidenceTier::Commentary => "assistant commentary",
+            EvidenceTier::ToolError => "tool error",
+            EvidenceTier::Tool => "tool",
         }
     }
 }
@@ -385,10 +415,16 @@ impl EntryRole {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TranscriptEntry {
     pub step_index: i64,
-    pub role: EntryRole,
+    pub tier: EvidenceTier,
     pub created_at: Option<String>,
     /// Already redacted.
     pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PendingToolCall {
+    name: String,
+    question_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -408,15 +444,20 @@ pub fn parse_transcript(path: &Path) -> Result<ParsedTranscript> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let reader = BufReader::new(file);
     let mut out = ParsedTranscript::default();
+    let mut pending_calls: VecDeque<PendingToolCall> = VecDeque::new();
     for line in reader.split(b'\n') {
         let Ok(bytes) = line else { break };
         if bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         out.line_count += 1;
+        if bytes.len() > MAX_LINE_BYTES {
+            out.bad_lines += 1;
+            continue;
+        }
         let text = String::from_utf8_lossy(&bytes);
         match serde_json::from_str::<Value>(&text) {
-            Ok(step) => parse_step(&step, &mut out),
+            Ok(step) => parse_step(&step, &mut out, &mut pending_calls),
             Err(_) => out.bad_lines += 1,
         }
     }
@@ -429,7 +470,33 @@ pub fn count_lines(path: &Path) -> usize {
     BufReader::new(file).split(b'\n').flatten().filter(|l| !l.iter().all(u8::is_ascii_whitespace)).count()
 }
 
-fn parse_step(step: &Value, out: &mut ParsedTranscript) {
+fn summarize_ask_question(args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+    let raw = args?.get("questions")?;
+    let parsed: Value = match raw {
+        Value::String(s) => serde_json::from_str(s).ok()?,
+        other => other.clone(),
+    };
+    let arr = parsed.as_array()?;
+    let qs: Vec<String> = arr
+        .iter()
+        .filter_map(|item| item.get("question").and_then(Value::as_str).map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!qs.is_empty()).then(|| qs.join(" | "))
+}
+
+fn looks_like_ask_question_reply(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    trimmed.starts_with("Duration:") && trimmed.contains("\nA1:")
+}
+
+fn looks_like_subagent_notification(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    trimmed.starts_with("<subagent_notification>")
+        || (trimmed.starts_with("Message Type:") && trimmed.contains("Sender:"))
+}
+
+fn parse_step(step: &Value, out: &mut ParsedTranscript, pending_calls: &mut VecDeque<PendingToolCall>) {
     let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
     let step_index = step.get("step_index").and_then(Value::as_i64).unwrap_or(-1);
     let created_at = step.get("created_at").and_then(Value::as_str).map(str::to_string);
@@ -440,21 +507,40 @@ fn parse_step(step: &Value, out: &mut ParsedTranscript) {
         out.last_ts = Some(ts.clone());
     }
     let content = step.get("content").and_then(Value::as_str).unwrap_or("");
-    let push = |out: &mut ParsedTranscript, role: EntryRole, raw: String| {
-        let text = redact_text(&raw).trim().to_string();
+    let push = |out: &mut ParsedTranscript, tier: EvidenceTier, raw: String| {
+        let clipped = clip(raw.trim(), MAX_ROW_CHARS);
+        let text = redact_text(&clipped).trim().to_string();
         if !text.is_empty() {
-            out.entries.push(TranscriptEntry { step_index, role, created_at: created_at.clone(), text });
+            out.entries.push(TranscriptEntry { step_index, tier, created_at: created_at.clone(), text });
         }
     };
     match step_type {
         "USER_INPUT" => {
-            out.user_turns += 1;
-            push(out, EntryRole::User, clip(&clean_user_input(content), USER_MAX_CHARS));
+            pending_calls.clear();
+            let cleaned = clean_user_input(content);
+            if looks_like_subagent_notification(&cleaned) {
+                push(out, EvidenceTier::OtherAgent, clip(&cleaned, CHECKPOINT_MAX_CHARS));
+            } else {
+                out.user_turns += 1;
+                push(out, EvidenceTier::Human, clip(&cleaned, USER_MAX_CHARS));
+            }
         }
         "PLANNER_RESPONSE" => {
+            pending_calls.clear();
+            let calls = step.get("tool_calls").and_then(Value::as_array);
+            let has_calls = calls.is_some_and(|c| !c.is_empty());
             let mut text = clip(content.trim(), ASSISTANT_MAX_CHARS);
-            if let Some(calls) = step.get("tool_calls").and_then(Value::as_array) {
+            if let Some(calls) = calls {
                 collect_path_hints(calls, &mut out.path_hints);
+                for call in calls {
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+                    let question_summary = if name == "ask_question" {
+                        summarize_ask_question(call.get("args").and_then(Value::as_object))
+                    } else {
+                        None
+                    };
+                    pending_calls.push_back(PendingToolCall { name, question_summary });
+                }
                 let summary = summarize_tool_calls(calls);
                 if !summary.is_empty() {
                     if !text.is_empty() {
@@ -464,24 +550,63 @@ fn parse_step(step: &Value, out: &mut ParsedTranscript) {
                     text.push_str(&summary);
                 }
             }
-            push(out, EntryRole::Assistant, text);
+            let tier = if has_calls { EvidenceTier::Commentary } else { EvidenceTier::Final };
+            push(out, tier, text);
         }
         "GENERIC" => {
+            let pending = pending_calls.pop_front();
             let exit_code = step.get("exit_code").and_then(Value::as_i64);
             let status = step.get("status").and_then(Value::as_str).unwrap_or("");
             let error = step.get("error").and_then(Value::as_str).unwrap_or("");
             let failed = exit_code.is_some_and(|c| c != 0) || status == "ERROR" || !error.is_empty();
+            let body = if !error.is_empty() {
+                error.to_string()
+            } else {
+                tool_output_body(content)
+            };
+            let trimmed_body = body.trim();
             if failed {
                 let mut text = String::new();
                 if let Some(code) = exit_code.filter(|c| *c != 0) {
                     text.push_str(&format!("exit_code={code}: "));
                 }
-                let body = if !error.is_empty() { error.to_string() } else { tool_output_body(content) };
-                text.push_str(&clip(body.trim(), TOOL_ERROR_MAX_CHARS));
-                push(out, EntryRole::ToolError, text);
+                text.push_str(&clip(trimmed_body, TOOL_ERROR_MAX_CHARS));
+                push(out, EvidenceTier::ToolError, text);
+            } else if pending.as_ref().is_some_and(|p| p.name == "ask_question")
+                || looks_like_ask_question_reply(trimmed_body)
+            {
+                let text = match pending.and_then(|p| p.question_summary) {
+                    Some(q) => format!("Assistant question: {q}\nHuman reply: {}", clip(trimmed_body, USER_MAX_CHARS)),
+                    None => format!("Human reply: {}", clip(trimmed_body, USER_MAX_CHARS)),
+                };
+                push(out, EvidenceTier::Human, text);
+            } else if pending
+                .as_ref()
+                .is_some_and(|p| matches!(p.name.as_str(), "invoke_subagent" | "send_message"))
+                || looks_like_subagent_notification(trimmed_body)
+            {
+                push(out, EvidenceTier::OtherAgent, clip(trimmed_body, TOOL_OUTPUT_MAX_CHARS));
+            } else if let Some(p) = pending.as_ref().filter(|p| NOISE_TOOLS.contains(&p.name.as_str())) {
+                let _ = p;
+            } else if !trimmed_body.is_empty() {
+                let prefix = pending
+                    .as_ref()
+                    .map(|p| format!("[{}] ", p.name))
+                    .unwrap_or_default();
+                push(
+                    out,
+                    EvidenceTier::Tool,
+                    format!("{prefix}{}", clip(trimmed_body, TOOL_OUTPUT_MAX_CHARS)),
+                );
             }
         }
-        "CHECKPOINT" => push(out, EntryRole::Checkpoint, clip(content.trim(), CHECKPOINT_MAX_CHARS)),
+        "CHECKPOINT" => {
+            pending_calls.clear();
+            push(out, EvidenceTier::OtherAgent, clip(content.trim(), CHECKPOINT_MAX_CHARS));
+        }
+        "SYSTEM_MESSAGE" if looks_like_subagent_notification(content) => {
+            push(out, EvidenceTier::OtherAgent, clip(content.trim(), CHECKPOINT_MAX_CHARS));
+        }
         _ => {}
     }
 }
@@ -599,30 +724,79 @@ pub fn clip(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Render the parsed transcript as compact text for the Phase 1 prompt,
-/// keeping the head and the (more decisive) tail within `max_chars`.
+/// Render parsed transcript using Codex V2-style tiered provenance budgeting:
+/// selects newest evidence first within each priority tier (`Human > Final >
+/// OtherAgent > Commentary > ToolError > Tool`), then renders selected items in
+/// original chronological order while collapsing omitted gaps.
 pub fn render_transcript(parsed: &ParsedTranscript, max_chars: usize) -> String {
-    let lines: Vec<String> = parsed
+    let rows: Vec<(EvidenceTier, String)> = parsed
         .entries
         .iter()
         .map(|e| {
             let ts = e.created_at.as_deref().unwrap_or("?");
-            format!("[{ts}] {}: {}", e.role.label(), e.text)
+            let formatted = format!("[{} | {ts}]\n{}", e.tier.label(), e.text);
+            (e.tier, clip(&formatted, MAX_ROW_CHARS))
         })
         .collect();
-    let full = lines.join("\n\n");
-    let total = full.chars().count();
-    if total <= max_chars {
-        return full;
+
+    if rows.is_empty() || max_chars == 0 {
+        return String::new();
     }
-    let head_budget = max_chars * 2 / 5;
-    let tail_budget = max_chars - head_budget;
-    let head: String = full.chars().take(head_budget).collect();
-    let tail: String = full.chars().skip(total - tail_budget).collect();
-    format!(
-        "{head}\n\n[... {} chars of the middle of this transcript omitted ...]\n\n{tail}",
-        total - head_budget - tail_budget
-    )
+
+    let separator = 2usize; // "\n\n"
+    let omitted_cost = OMITTED_MARKER.chars().count() + separator;
+    let total_untrimmed: usize = rows
+        .iter()
+        .map(|(_, s)| s.chars().count() + separator)
+        .sum::<usize>()
+        .saturating_sub(separator);
+    if total_untrimmed <= max_chars {
+        return rows.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n\n");
+    }
+
+    let mut remaining = max_chars.saturating_sub(omitted_cost);
+    let mut selected: Vec<Option<String>> = vec![None; rows.len()];
+
+    for tier in EvidenceTier::ALL_BY_PRIORITY {
+        for (idx, (row_tier, text)) in rows.iter().enumerate().rev() {
+            if *row_tier != tier || remaining < 24 {
+                continue;
+            }
+            let text_len = text.chars().count();
+            let chosen = if text_len + separator <= remaining {
+                text.clone()
+            } else if tier == EvidenceTier::Tool && remaining > 40 {
+                // Only trim low-tier tool outputs to fill residual budget; never silently chop a high-tier message when small budget remains.
+                clip(text, remaining.saturating_sub(separator + 16))
+            } else {
+                continue;
+            };
+            let used = chosen.chars().count() + separator;
+            remaining = remaining.saturating_sub(used);
+            selected[idx] = Some(chosen);
+        }
+    }
+
+    let mut chunks = Vec::new();
+    let mut in_gap = false;
+    for slot in selected {
+        match slot {
+            Some(text) => {
+                chunks.push(text);
+                in_gap = false;
+            }
+            None if !in_gap => {
+                chunks.push(OMITTED_MARKER.to_string());
+                in_gap = true;
+            }
+            None => {}
+        }
+    }
+    let rendered = chunks.join("\n\n");
+    if rendered.chars().count() > max_chars {
+        return clip(&rendered, max_chars.saturating_sub(16));
+    }
+    rendered
 }
 
 #[cfg(test)]
@@ -650,27 +824,37 @@ mod tests {
                 "content":"<USER_REQUEST>\n修复 bug, key sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 <private>my secret</private>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>"}),
             serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-23T08:00:01Z",
                 "thinking":"hidden chain of thought","content":"先看代码。",
-                "tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test\"","Cwd":"\"/work/repo\""}},{"name":"update_focus","args":{"focus":"\"x\""}},{"name":"read_file","args":{"Path":"\"/work/repo/src/lib.rs\""}}]}),
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test\"","Cwd":"\"/work/repo\""}},{"name":"update_focus","args":{"focus":"\"x\""}},{"name":"read_file","args":{"Path":"\"/work/repo/src/lib.rs\""}},{"name":"ask_question","args":{"questions":[{"question":"用哪种策略？"}]}}]}),
             serde_json::json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","exit_code":101,"created_at":"2026-12-23T08:00:02Z",
                 "content":"Created At: a\nCompleted At: b\nCommand exited with code 101.\n\nCommand output:\nerror[E0308]: mismatched types\r\n"}),
-            serde_json::json!({"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","exit_code":0,"created_at":"2026-12-23T08:00:03Z","content":"ok output"}),
-            serde_json::json!({"step_index":4,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"GenerateContent failed","created_at":"2026-12-23T08:00:04Z","content":"x"}),
-            serde_json::json!({"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-23T08:00:05Z","content":"noise"}),
-            serde_json::json!({"step_index":6,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-23T08:00:06Z","content":"# Resuming\nsummary <agy-memory-context>old memory</agy-memory-context> done"}),
+            serde_json::json!({"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-23T08:00:03Z","content":"ok update_focus"}),
+            serde_json::json!({"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-23T08:00:04Z","content":"Created At: a\nCompleted At: b\npub fn demo() -> i32 { 42 }"}),
+            serde_json::json!({"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-23T08:00:05Z","content":"Duration: 5s\nA1: (Recommended) 分层保留"}),
+            serde_json::json!({"step_index":6,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"GenerateContent failed","created_at":"2026-12-23T08:00:06Z","content":"x"}),
+            serde_json::json!({"step_index":7,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-23T08:00:07Z","content":"noise"}),
+            serde_json::json!({"step_index":8,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-23T08:00:08Z","content":"# Resuming\nsummary <agy-memory-context>old memory</agy-memory-context> done"}),
         ];
         let path = write_transcript(tmp.path(), "c1", &lines);
         // A corrupt line must not abort parsing.
         fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{not json\n").unwrap();
 
         let parsed = parse_transcript(&path).unwrap();
-        assert_eq!(parsed.line_count, 8);
+        assert_eq!(parsed.line_count, 10);
         assert_eq!(parsed.bad_lines, 1);
         assert_eq!(parsed.user_turns, 1);
         assert_eq!(parsed.first_ts.as_deref(), Some("2026-12-23T08:00:00Z"));
-        let roles: Vec<_> = parsed.entries.iter().map(|e| e.role).collect();
+        let tiers: Vec<_> = parsed.entries.iter().map(|e| e.tier).collect();
         assert_eq!(
-            roles,
-            vec![EntryRole::User, EntryRole::Assistant, EntryRole::ToolError, EntryRole::ToolError, EntryRole::Checkpoint]
+            tiers,
+            vec![
+                EvidenceTier::Human,
+                EvidenceTier::Commentary,
+                EvidenceTier::ToolError,
+                EvidenceTier::Tool,
+                EvidenceTier::Human,
+                EvidenceTier::ToolError,
+                EvidenceTier::OtherAgent,
+            ]
         );
         let rendered = render_transcript(&parsed, 100_000);
         assert!(rendered.contains("修复 bug"));
@@ -681,31 +865,59 @@ mod tests {
         assert!(!rendered.contains("hidden chain of thought"));
         assert!(rendered.contains("run_command(cargo test)"));
         assert!(rendered.contains("read_file(/work/repo/src/lib.rs)"));
-        assert!(!rendered.contains("update_focus"));
+        assert!(!rendered.contains("ok update_focus"));
         assert!(rendered.contains("exit_code=101: error[E0308]: mismatched types"));
+        assert!(rendered.contains("[read_file] pub fn demo() -> i32 { 42 }"));
+        assert!(rendered.contains("Assistant question: 用哪种策略？"));
+        assert!(rendered.contains("Human reply: Duration: 5s\nA1: (Recommended) 分层保留"));
         assert!(rendered.contains("GenerateContent failed"));
-        assert!(!rendered.contains("ok output"));
         assert!(!rendered.contains("noise"));
         assert!(parsed.path_hints.contains(&PathBuf::from("/work/repo")));
-        assert_eq!(count_lines(&path), 8);
+        assert_eq!(count_lines(&path), 10);
     }
 
     #[test]
-    fn render_truncates_middle() {
-        let mut parsed = ParsedTranscript::default();
-        for i in 0..200 {
-            parsed.entries.push(TranscriptEntry {
-                step_index: i,
-                role: EntryRole::User,
-                created_at: None,
-                text: format!("message number {i} {}", "x".repeat(50)),
-            });
-        }
-        let out = render_transcript(&parsed, 2000);
-        assert!(out.chars().count() < 2200);
-        assert!(out.contains("message number 0 "));
-        assert!(out.contains("message number 199 "));
-        assert!(out.contains("omitted"));
+    fn render_prioritizes_tiers_and_keeps_chronological_order() {
+        let parsed = ParsedTranscript {
+            entries: vec![
+                TranscriptEntry {
+                    step_index: 0,
+                    tier: EvidenceTier::Human,
+                    created_at: Some("t0".into()),
+                    text: "HUMAN_EARLY_REQUEST".into(),
+                },
+                TranscriptEntry {
+                    step_index: 1,
+                    tier: EvidenceTier::Tool,
+                    created_at: Some("t1".into()),
+                    text: format!("TOOL_BULK {}", "x".repeat(600)),
+                },
+                TranscriptEntry {
+                    step_index: 2,
+                    tier: EvidenceTier::Human,
+                    created_at: Some("t2".into()),
+                    text: "HUMAN_LATE_CORRECTION".into(),
+                },
+                TranscriptEntry {
+                    step_index: 3,
+                    tier: EvidenceTier::Final,
+                    created_at: Some("t3".into()),
+                    text: "ASSISTANT_FINAL_ANSWER".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let out = render_transcript(&parsed, 195);
+        assert!(out.chars().count() <= 195, "len={}", out.chars().count());
+        assert!(out.contains("HUMAN_EARLY_REQUEST"), "{out}");
+        assert!(out.contains("HUMAN_LATE_CORRECTION"), "{out}");
+        assert!(out.contains("ASSISTANT_FINAL_ANSWER"), "{out}");
+        assert!(!out.contains("TOOL_BULK"), "low-tier tool output should drop first when budget only fits high tiers: {out}");
+        assert!(out.contains(OMITTED_MARKER), "{out}");
+        let p0 = out.find("HUMAN_EARLY_REQUEST").unwrap();
+        let p2 = out.find("HUMAN_LATE_CORRECTION").unwrap();
+        let p3 = out.find("ASSISTANT_FINAL_ANSWER").unwrap();
+        assert!(p0 < p2 && p2 < p3, "chronological order must be preserved");
     }
 
     #[test]
@@ -754,13 +966,25 @@ mod tests {
             consolidated_at: Some("2026-01-01T00:00:00Z".into()),
             status: Some("consolidated".into()),
             run_id: None,
+            fail_count: 0,
+            retry_after: None,
+            last_error: None,
         };
         assert!(!is_eligible(&a, Some(&row), &index, &opts));
         row.last_mtime = Some(a.mtime - 10.0);
         assert!(is_eligible(&a, Some(&row), &index, &opts));
-        // Pending (abandoned run) rows stay eligible.
+        // Retry backoff blocks until retry_after passes or file mtime advances.
         row.last_mtime = Some(a.mtime);
         row.consolidated_at = None;
+        row.retry_after = Some((opts.now + chrono::Duration::seconds(600)).to_rfc3339());
+        assert!(!is_eligible(&a, Some(&row), &index, &opts));
+        row.last_mtime = Some(a.mtime - 10.0);
+        assert!(is_eligible(&a, Some(&row), &index, &opts));
+        row.last_mtime = Some(a.mtime);
+        row.retry_after = Some((opts.now - chrono::Duration::seconds(10)).to_rfc3339());
+        assert!(is_eligible(&a, Some(&row), &index, &opts));
+        row.retry_after = None;
+        // Pending (abandoned run) rows stay eligible.
         assert!(is_eligible(&a, Some(&row), &index, &opts));
         // Subagent conversations are skipped by default.
         index.insert("a", ConversationMeta { parent_id: Some("p".into()), ..Default::default() });

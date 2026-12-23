@@ -38,6 +38,14 @@ pub const ENV_AUTO_MODEL: &str = "AGY_MEMORY_AUTO_MODEL";
 pub const ENV_MANUAL_MODEL: &str = "AGY_MEMORY_MANUAL_MODEL";
 /// Env var overriding the embedded MCP App HTML with a local file path (dev hot-reload).
 pub const ENV_UI_HTML: &str = "AGY_MEMORY_UI_HTML";
+/// Env var enabling/disabling background auto-update checks (`0`/`false`/`off` disables).
+pub const ENV_AUTO_UPDATE: &str = "AGY_MEMORY_AUTO_UPDATE";
+/// Env var overriding the update channel (`stable` | `beta`).
+pub const ENV_UPDATE_CHANNEL: &str = "AGY_MEMORY_UPDATE_CHANNEL";
+/// Env var overriding the GitHub repository slug used for self-updates.
+pub const ENV_UPDATE_REPO: &str = "AGY_MEMORY_UPDATE_REPO";
+/// Env var overriding Phase 1 max rendered transcript characters per session.
+pub const ENV_PHASE1_MAX_CHARS: &str = "AGY_MEMORY_PHASE1_MAX_CHARS";
 
 pub const CONFIG_FILENAME: &str = "config.json";
 pub const CONFIG_TMP_FILENAME: &str = "config.json.tmp";
@@ -49,6 +57,11 @@ pub const DEFAULT_MANUAL_MODEL: &str = "Gemini Helium (Medium)";
 pub const DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS: usize = 5;
 pub const DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS: u64 = 24;
 pub const DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: u64 = 60;
+pub const DEFAULT_AUTO_UPDATE_ENABLED: bool = true;
+pub const DEFAULT_UPDATE_CHANNEL: &str = "stable";
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
+pub const DEFAULT_UPDATE_REPO: &str = "sunstrikes/agy-memory";
+pub const DEFAULT_PHASE1_MAX_CHARS: usize = 120_000;
 /// Unfinished consolidation runs started within this window suppress auto-triggers.
 pub const IN_FLIGHT_RUN_WINDOW_MINUTES: i64 = 30;
 
@@ -92,6 +105,43 @@ fn default_min_sessions() -> usize {
 }
 fn default_max_hours() -> u64 {
     DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS
+}
+fn default_update_enabled() -> bool {
+    DEFAULT_AUTO_UPDATE_ENABLED
+}
+fn default_update_channel() -> String {
+    DEFAULT_UPDATE_CHANNEL.to_string()
+}
+fn default_update_interval_hours() -> u64 {
+    DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+}
+
+pub fn normalize_update_channel(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" | "release" => Some("stable"),
+        "beta" | "prerelease" | "pre" => Some("beta"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfigData {
+    #[serde(default = "default_update_enabled")]
+    pub auto_enabled: bool,
+    #[serde(default = "default_update_channel")]
+    pub channel: String,
+    #[serde(default = "default_update_interval_hours")]
+    pub check_interval_hours: u64,
+}
+
+impl Default for UpdateConfigData {
+    fn default() -> Self {
+        Self {
+            auto_enabled: DEFAULT_AUTO_UPDATE_ENABLED,
+            channel: DEFAULT_UPDATE_CHANNEL.to_string(),
+            check_interval_hours: DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +188,8 @@ pub struct ConfigData {
     pub auto_consolidate: AutoConsolidateData,
     #[serde(default)]
     pub manual_consolidate: ManualConsolidateData,
+    #[serde(default)]
+    pub update: UpdateConfigData,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +200,8 @@ pub struct PersistedConfigFile {
     pub auto_consolidate: AutoConsolidateData,
     #[serde(default)]
     pub manual_consolidate: ManualConsolidateData,
+    #[serde(default)]
+    pub update: UpdateConfigData,
 }
 
 impl From<&ConfigData> for PersistedConfigFile {
@@ -156,6 +210,7 @@ impl From<&ConfigData> for PersistedConfigFile {
             version: CONFIG_VERSION,
             auto_consolidate: data.auto_consolidate.clone(),
             manual_consolidate: data.manual_consolidate.clone(),
+            update: data.update.clone(),
         }
     }
 }
@@ -165,6 +220,7 @@ impl From<PersistedConfigFile> for ConfigData {
         Self {
             auto_consolidate: file.auto_consolidate,
             manual_consolidate: file.manual_consolidate,
+            update: file.update,
         }
     }
 }
@@ -261,6 +317,12 @@ fn sanitize_loaded_config(mut data: ConfigData) -> ConfigData {
     } else {
         data.manual_consolidate.model = manual_model;
     }
+    data.update.channel = normalize_update_channel(&data.update.channel)
+        .unwrap_or(DEFAULT_UPDATE_CHANNEL)
+        .to_string();
+    if data.update.check_interval_hours < 1 {
+        data.update.check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS;
+    }
     data
 }
 
@@ -277,6 +339,12 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
     if data.auto_consolidate.min_sessions < 1 {
         bail!("auto_consolidate.min_sessions must be >= 1");
     }
+    let Some(channel) = normalize_update_channel(&data.update.channel) else {
+        bail!("update.channel must be `stable` or `beta`");
+    };
+    if data.update.check_interval_hours < 1 {
+        bail!("update.check_interval_hours must be >= 1");
+    }
     Ok(ConfigData {
         auto_consolidate: AutoConsolidateData {
             enabled: data.auto_consolidate.enabled,
@@ -286,6 +354,11 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
         },
         manual_consolidate: ManualConsolidateData {
             model: manual_model.to_string(),
+        },
+        update: UpdateConfigData {
+            auto_enabled: data.update.auto_enabled,
+            channel: channel.to_string(),
+            check_interval_hours: data.update.check_interval_hours,
         },
     })
 }
@@ -370,6 +443,22 @@ where
             );
         }
     }
+    if let Some(raw) = env_get(ENV_AUTO_UPDATE) {
+        effective.update.auto_enabled = parse_auto_consolidate_enabled(&raw);
+        env_overrides.insert(
+            "update.auto_enabled".to_string(),
+            EnvOverride { env_var: ENV_AUTO_UPDATE.to_string(), value: raw },
+        );
+    }
+    if let Some(raw) = env_get(ENV_UPDATE_CHANNEL)
+        && let Some(chan) = normalize_update_channel(&raw)
+    {
+        effective.update.channel = chan.to_string();
+        env_overrides.insert(
+            "update.channel".to_string(),
+            EnvOverride { env_var: ENV_UPDATE_CHANNEL.to_string(), value: chan.to_string() },
+        );
+    }
 
     ConfigState {
         config: file_cfg,
@@ -398,7 +487,7 @@ pub fn ensure_config_gitignored(memory_root: &Path) -> Result<()> {
         Err(err) => return Err(err).with_context(|| format!("read {}", gitignore_path.display())),
     };
     let mut changed = !gitignore_path.exists();
-    for entry in [CONFIG_FILENAME, CONFIG_TMP_FILENAME] {
+    for entry in [CONFIG_FILENAME, CONFIG_TMP_FILENAME, "update-state.json*", "update.lock", "*.lock"] {
         let already = existing.lines().any(|line| line.trim() == entry);
         if !already {
             if !existing.is_empty() && !existing.ends_with('\n') {
@@ -451,6 +540,12 @@ pub struct Ctx {
     pub auto_consolidate: AutoConsolidateConfig,
     /// Effective model used for manual `/consolidate-memory` runs.
     pub manual_model: String,
+    /// Auto-update preferences.
+    pub auto_update: UpdateConfigData,
+    /// GitHub repo slug (`owner/repo`) for self-updates.
+    pub update_repo: String,
+    /// Max rendered transcript chars per Phase 1 session.
+    pub phase1_max_chars: usize,
     pub now: DateTime<Utc>,
 }
 
@@ -462,6 +557,8 @@ impl Ctx {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/root"));
         let mut ctx = Ctx::for_home(&home);
+        // Enable auto-update by default in real runtime; `for_home` defaults to off so unit tests stay offline.
+        ctx.auto_update.auto_enabled = DEFAULT_AUTO_UPDATE_ENABLED;
         if let Some(root) = non_empty_env(ENV_MEMORY_HOME) {
             ctx.memory_root = expand_tilde(&root, &home);
         }
@@ -478,6 +575,15 @@ impl Ctx {
         if let Some(bin) = non_empty_env(ENV_ENGRAM_BIN) {
             ctx.engram_bin_override = Some(expand_tilde(&bin, &home));
         }
+        if let Some(repo) = non_empty_env(ENV_UPDATE_REPO) {
+            ctx.update_repo = repo.trim().to_string();
+        }
+        if let Some(raw) = non_empty_env(ENV_PHASE1_MAX_CHARS)
+            && let Ok(val) = raw.trim().parse::<usize>()
+            && val >= 2_000
+        {
+            ctx.phase1_max_chars = val;
+        }
         let cfg_state = load_config_state(&ctx.config_path());
         ctx.apply_config_state(&cfg_state);
         ctx
@@ -486,7 +592,9 @@ impl Ctx {
     /// Context rooted at an explicit home directory (used by tests; reads `config.json` if present, no env vars).
     pub fn for_home(home: &Path) -> Ctx {
         let memory_root = home.join(".agy-memory");
-        let cfg_state = load_config_state_with_env(&memory_root.join(CONFIG_FILENAME), |_| None);
+        let cfg_path = memory_root.join(CONFIG_FILENAME);
+        let cfg_exists = cfg_path.is_file();
+        let cfg_state = load_config_state_with_env(&cfg_path, |_| None);
         let mut ctx = Ctx {
             home: home.to_path_buf(),
             memory_root,
@@ -498,9 +606,18 @@ impl Ctx {
             engram_bin_override: None,
             auto_consolidate: AutoConsolidateConfig::default(),
             manual_model: DEFAULT_MANUAL_MODEL.to_string(),
+            auto_update: UpdateConfigData {
+                auto_enabled: false,
+                ..UpdateConfigData::default()
+            },
+            update_repo: DEFAULT_UPDATE_REPO.to_string(),
+            phase1_max_chars: DEFAULT_PHASE1_MAX_CHARS,
             now: Utc::now(),
         };
         ctx.apply_config_state(&cfg_state);
+        if !cfg_exists {
+            ctx.auto_update.auto_enabled = false;
+        }
         ctx
     }
 
@@ -513,6 +630,7 @@ impl Ctx {
             cooldown_minutes: state.cooldown_minutes,
         };
         self.manual_model = state.effective.manual_consolidate.model.clone();
+        self.auto_update = state.effective.update.clone();
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -653,6 +771,11 @@ mod tests {
             },
             manual_consolidate: ManualConsolidateData {
                 model: "Gemini Neon (High)".into(),
+            },
+            update: UpdateConfigData {
+                auto_enabled: false,
+                channel: "beta".into(),
+                check_interval_hours: 12,
             },
         };
         save_config_data(&mem_root, &custom).unwrap();

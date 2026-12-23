@@ -12,6 +12,7 @@ pub mod redact;
 pub mod selection;
 pub mod storage;
 pub mod workspace;
+pub mod workspace_lock;
 
 pub use error::CoreError;
 pub use phase1_output::{Phase1Output, Stage1Record, phase1_output_schema};
@@ -24,17 +25,19 @@ pub use redact::{
     REDACTED_PRIVATE, REDACTED_SECRET, contains_redacted_targets, estimate_tokens, redact_text,
 };
 pub use selection::{
-    DEFAULT_MAX_SELECTED, DEFAULT_MAX_UNUSED_DAYS, PruneReason, PrunedRecord, SelectionPolicy,
-    SelectionResult, select_phase2_memories,
+    DEFAULT_GLOBAL_MAX_UNUSED_DAYS, DEFAULT_MAX_SELECTED, DEFAULT_MAX_UNUSED_DAYS, PruneReason,
+    PrunedRecord, SelectionPolicy, SelectionResult, select_phase2_memories,
 };
 pub use storage::{
-    MemoryPaths, MemoryScope, rebuild_raw_memories_file, render_raw_memories,
-    rollout_summary_file_stem, sync_rollout_summaries, truncate_memory_summary,
-    validate_memory_summary,
+    MemoryPaths, MemoryScope, REQUIRED_SUMMARY_HEADINGS, rebuild_raw_memories_file,
+    render_raw_memories, rollout_summary_file_stem, sync_rollout_summaries,
+    truncate_memory_summary, validate_memory_summary, validate_memory_summary_strict,
 };
 pub use workspace::{
     ChangeStatus, WORKSPACE_DIFF_FILENAME, WORKSPACE_DIFF_MAX_BYTES, WorkspaceChange,
     WorkspaceDiff, commit_baseline, compute_workspace_diff, current_head_sha, ensure_git_repo,
     generate_workspace_diff, has_workspace_changes, remove_memory_symlinks, remove_workspace_diff,
-    render_workspace_diff_file,
+    render_workspace_diff_file, reset_git_repository, restore_git_baseline,
+    validate_consolidation_workspace,
 };
+pub use workspace_lock::MemoryWorkspaceLock;

@@ -51,6 +51,7 @@ impl Env {
             .env("HOME", &self.home)
             .env("ENGRAM_DATA_DIR", &self.engram_dir)
             .env("ENGRAM_NO_UPDATE_CHECK", "1")
+            .env("AGY_MEMORY_AUTO_UPDATE", "0")
             .env("AGY_MEMORY_ENGRAM_BIN", self.engram_bin.clone().unwrap_or_else(|| self.home.join("no-engram")))
             .current_dir(&self.home);
         c
@@ -159,6 +160,9 @@ fn rich_session() -> Vec<Value> {
              <private>my bank PIN is 4242</private> <agy-memory-context>OLD MEMORY BLOCK</agy-memory-context>"
         )),
         planner("Decision: use rusqlite bundled to avoid system sqlite. 决定使用 bundled SQLite。"),
+        json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "exit_code": 0,
+               "created_at": "2026-12-20T08:00:07Z",
+               "content": "Created At: x\nCompleted At: y\nCommand output:\nOK_TOOL_EVIDENCE_MARKER 42 tests passed\n"}),
         tool_error(),
         planner("Fixed by installing build-essential; tests pass."),
     ]
@@ -450,6 +454,8 @@ fn full_consolidation_pipeline() {
     assert!(staged.contains("[REDACTED_PRIVATE]"));
     assert!(staged.contains("以后所有回复用中文"));
     assert!(staged.contains("linker `cc` not found"));
+    assert!(staged.contains("OK_TOOL_EVIDENCE_MARKER"), "successful tool outputs must be preserved in tiered transcript");
+    assert!(staged.contains("rollout_primary_git_branch_hint: main"), "git branch must be captured");
     assert!(env.memory_root().join(".git").is_dir());
 
     // ---- apply-phase1
@@ -483,18 +489,29 @@ fn full_consolidation_pipeline() {
     assert!(fs::read_to_string(project_dir.join("raw_memories.md")).unwrap().contains("rusqlite"));
     assert!(fs::read_to_string(env.memory_root().join("global/raw_memories.md")).unwrap().contains("prefers replies in Chinese"));
 
-    // ---- simulated Phase 2 edits (with an accidental secret + over-budget summary)
-    fs::write(
-        env.memory_root().join("global/memory_summary.md"),
-        format!("v1\n- Reply in Chinese.\n- leaked {SECRET_GITHUB}\n"),
-    )
-    .unwrap();
+    // ---- simulated Phase 2 edits (first test strict validation rejection + baseline preservation)
+    let valid_global_summary = format!(
+        "v1\n\n## User Profile\nDev.\n\n## User preferences\n- Reply in Chinese.\n- leaked {SECRET_GITHUB}\n\n## General Tips\n- Check logs.\n\n## What's in Memory\n- Global prefs\n"
+    );
+    let valid_project_summary = "v1\n\n## User Profile\nDemo repo.\n\n## User preferences\n- Bundled sqlite.\n\n## General Tips\n- Install build-essential.\n\n## What's in Memory\n- build\n";
+
+    // Write invalid over-budget summary -> validate reports invalid; keep valid test in second run too.
+    fs::write(env.memory_root().join("global/memory_summary.md"), &valid_global_summary).unwrap();
     fs::write(env.memory_root().join("global/MEMORY.md"), format!("# Global\npassword = hunter2hunter2\n{SECRET_OPENAI}\n")).unwrap();
-    let long = format!("v1\n{}", "- bundled sqlite decision and linker fix details\n".repeat(300));
-    fs::write(project_dir.join("memory_summary.md"), long).unwrap();
+    let long = format!("v1\n\n## User Profile\nX\n\n## User preferences\n- Y\n\n## General Tips\n- Z\n\n## What's in Memory\n{}", "- bundled sqlite decision and linker fix details\n".repeat(300));
+    fs::write(project_dir.join("memory_summary.md"), &long).unwrap();
     fs::write(project_dir.join("MEMORY.md"), "# Task Group: build\n- rusqlite bundled\n").unwrap();
 
-    // ---- finalize
+    let invalid_val = env.json(&["consolidate", "validate", "--run-id", run_id.as_str()], None);
+    assert_eq!(invalid_val["valid"], json!(false), "{invalid_val}");
+    assert!(invalid_val["errors"][0].as_str().unwrap().contains("exceeds budget"), "{invalid_val}");
+
+    // Fix summary to strictly valid 4-heading within-budget version -> validate passes.
+    fs::write(project_dir.join("memory_summary.md"), valid_project_summary).unwrap();
+    let ok_val = env.json(&["consolidate", "validate", "--run-id", run_id.as_str()], None);
+    assert_eq!(ok_val["valid"], json!(true), "{ok_val}");
+
+    // ---- finalize (resets git repo to single commit!)
     let mut args = vec!["consolidate", "finalize", "--run-id", run_id.as_str()];
     if env.engram_bin.is_none() {
         args.push("--no-engram-sync");
@@ -502,6 +519,7 @@ fn full_consolidation_pipeline() {
     let fin = env.json(&args, None);
     let sha = fin["commit_sha"].as_str().unwrap().to_string();
     assert_eq!(sha.len(), 40, "{fin}");
+    assert_eq!(fin["baseline_reset"], json!(true));
     assert_eq!(fin["sessions_consolidated"], json!(3));
     assert!(!diff_path.exists());
     assert!(!staging.exists());
@@ -513,14 +531,14 @@ fn full_consolidation_pipeline() {
     assert!(global_summary.contains("[REDACTED_SECRET]"));
     let project_summary = fs::read_to_string(project_dir.join("memory_summary.md")).unwrap();
     assert!(project_summary.starts_with("v1\n"));
-    assert!(project_summary.chars().count() <= 5200 + 1, "{}", project_summary.chars().count());
-    assert!(fin["truncated_files"].as_array().unwrap().iter().any(|f| f.as_str().unwrap().ends_with("memory_summary.md")));
+    assert!(project_summary.chars().count() <= 5200, "{}", project_summary.chars().count());
 
     let git = |args: &[&str]| {
         let o = Command::new("git").arg("-C").arg(env.memory_root()).args(args).output().unwrap();
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
     assert_eq!(git(&["rev-parse", "HEAD"]), sha);
+    assert_eq!(git(&["rev-list", "--count", "HEAD"]), "1", "finalize must reset git repository to single commit");
     assert_eq!(git(&["status", "--porcelain"]), "", "memory root must be clean after finalize");
     let tracked = git(&["ls-files"]);
     assert!(!tracked.contains("state.db") && !tracked.contains(".staging") && !tracked.contains("phase2_workspace_diff"));
@@ -587,13 +605,41 @@ fn full_consolidation_pipeline() {
     let again = env.json(&["consolidate", "finalize", "--run-id", &run2], None);
     assert_eq!(again["already_finalized"], json!(true));
 
-    // Resumed conversation becomes eligible again.
+    // Resumed conversation becomes eligible again; verify strict finalize failure rejects + preserves baseline.
     env.transcript("rich", &[rich_session(), vec![user("one more thing")]].concat(), Duration::from_secs(600));
     let prep3 = env.json(&["consolidate", "prepare", "--cwd", &repo, "--current-conversation", "current"], None);
     let ids3: Vec<&str> = prep3["sessions"].as_array().unwrap().iter().map(|s| s["conversation_id"].as_str().unwrap()).collect();
     assert_eq!(ids3, vec!["rich"]);
+    let run3 = prep3["run_id"].as_str().unwrap().to_string();
+    let staging3 = PathBuf::from(prep3["staging_dir"].as_str().unwrap());
+    let res3 = staging3.join("phase1_results.json");
+    fs::write(
+        &res3,
+        serde_json::to_string(&vec![json!({"conversation_id": "rich", "status": "ok", "rollout_slug": "rich-v2",
+            "rollout_summary": "Updated summary", "raw_memory": "- new fact"})])
+        .unwrap(),
+    )
+    .unwrap();
+    let app3 = env.json(&["consolidate", "apply-phase1", "--run-id", &run3, "--input", res3.to_str().unwrap()], None);
+    assert_eq!(app3["has_changes"], json!(true));
+    // Corrupt project summary (missing required headings) -> finalize MUST fail and restore valid baseline!
+    fs::write(project_dir.join("memory_summary.md"), "v1\nbroken summary\n").unwrap();
+    let bad_fin = env.run(&["consolidate", "finalize", "--run-id", &run3, "--no-engram-sync"], None);
+    assert!(!bad_fin.status.success(), "invalid summary must make finalize fail");
+    let bad_json: Value = serde_json::from_slice(&bad_fin.stdout).unwrap();
+    assert!(bad_json["error"].as_str().unwrap().contains("baseline preserved"));
+    assert_eq!(
+        fs::read_to_string(project_dir.join("memory_summary.md")).unwrap(),
+        valid_project_summary,
+        "previous valid baseline must be restored on validation failure"
+    );
+    let (r3_status, r3_err): (String, Option<String>) = conn
+        .query_row("SELECT status, error_message FROM consolidation_runs WHERE run_id = ?1", [&run3], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(r3_status, "failed");
+    assert!(r3_err.unwrap().contains("missing required heading"));
 
-    // ---- status
+    // ---- status (last finished run remains run2, not failed run3)
     let st = env.json(&["status", "--cwd", &repo, "--json"], None);
     assert_eq!(st["repo"]["repo_id"], json!(repo_id));
     assert_eq!(st["global"]["memory_summary"]["exists"], json!(true));
@@ -793,12 +839,15 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
     assert!(!resps[2]["result"]["contents"][0]["text"].as_str().unwrap().is_empty());
 
     let tools = resps[3]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 12);
     let open_tool = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
     assert_eq!(open_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"], json!([{"type":"global","title":"记忆"}]));
 
     let ov = &resps[4]["result"]["structuredContent"]["overview"];
     assert_eq!(ov["active_memories"], 3);
+    let init_list = &resps[4]["result"]["structuredContent"]["initial_memories"];
+    assert_eq!(init_list["total"], 3);
+    assert_eq!(init_list["items"].as_array().unwrap().len(), 3);
     assert!(serde_json::to_string(&resps[4]).unwrap().len() < 50_000);
 
     let list_sc = &resps[5]["result"]["structuredContent"];
@@ -874,33 +923,30 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
         assert!(!String::from_utf8_lossy(&gone_out.stdout).contains("ADR UniqueAlpha"));
     }
 
-    // 3. Handbook delete_rollout (+ paired Engram soft-delete) -> revert_to_commit forward commit -> config save & env override.
+    // 3. Handbook delete_rollout (+ paired Engram soft-delete, leaves dirty diff for next Phase 2) -> revert_to_commit rejected -> config save & env override.
+    let _ = initial_sha;
     let hb_resps = rpc_batch(
         &[
             json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"ui_mutate_handbook","arguments":{"action":"delete_rollout","rel_path":"global/memory_summary.md"}}}),
             json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"ui_mutate_handbook","arguments":{"action":"delete_rollout","rel_path":rollout_rel,"also_soft_delete_engram":true}}}),
-            json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"ui_mutate_handbook","arguments":{"action":"revert_to_commit","commit_sha":initial_sha}}}),
-            json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"ui_save_config","arguments":{"config":{"auto_consolidate":{"enabled":false,"model":"Gemini Hydrogen (High)","min_sessions":8,"max_hours":48},"manual_consolidate":{"model":"Gemini Neon (High)"}}}}}),
+            json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"ui_get_handbooks","arguments":{"scope":"global"}}}),
+            json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"ui_mutate_handbook","arguments":{"action":"revert_to_commit"}}}),
+            json!({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"ui_save_config","arguments":{"config":{"auto_consolidate":{"enabled":false,"model":"Gemini Hydrogen (High)","min_sessions":8,"max_hours":48},"manual_consolidate":{"model":"Gemini Neon (High)"},"update":{"auto_enabled":false,"channel":"beta","check_interval_hours":12}}}}}),
         ],
         &[("AGY_MEMORY_AUTO_MODEL", "pro")],
     );
     assert_eq!(hb_resps[0]["result"]["isError"], true, "deleting memory_summary.md must fail");
     assert_eq!(hb_resps[1]["result"]["structuredContent"]["ok"], true);
     assert_eq!(hb_resps[1]["result"]["structuredContent"]["engram_soft_deleted"], 1);
-    assert_eq!(hb_resps[2]["result"]["structuredContent"]["ok"], true);
-    assert!(env.memory_root().join(rollout_rel).is_file(), "revert_to_commit must restore deleted rollout");
-    let commit_count: usize = String::from_utf8_lossy(
-        &Command::new("git").arg("-C").arg(env.memory_root()).args(["rev-list", "--count", "HEAD"]).output().unwrap().stdout,
-    )
-    .trim()
-    .parse()
-    .unwrap();
-    assert_eq!(commit_count, 3, "initial + delete + forward revert = 3 commits");
+    assert!(hb_resps[1]["result"]["structuredContent"]["commit_sha"].is_null(), "delete_rollout must leave deletion in diff");
+    assert_eq!(hb_resps[2]["result"]["structuredContent"]["baseline"]["dirty_files_count"], 1);
+    assert_eq!(hb_resps[3]["result"]["isError"], true, "revert_to_commit must be rejected");
 
-    let cfg_sc = &hb_resps[3]["result"]["structuredContent"];
+    let cfg_sc = &hb_resps[4]["result"]["structuredContent"];
     assert_eq!(cfg_sc["saved"], true);
     assert_eq!(cfg_sc["config"]["auto_consolidate"]["model"], "Gemini Hydrogen (High)");
     assert_eq!(cfg_sc["effective"]["auto_consolidate"]["model"], "pro");
+    assert_eq!(cfg_sc["config"]["update"]["channel"], "beta");
     assert_eq!(cfg_sc["env_overrides"]["auto_consolidate.model"]["env_var"], "AGY_MEMORY_AUTO_MODEL");
     assert!(env.memory_root().join("config.json").is_file());
 }

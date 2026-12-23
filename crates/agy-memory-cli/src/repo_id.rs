@@ -204,18 +204,23 @@ fn is_git_marker(dotgit: &Path) -> bool {
     fs::read_to_string(dotgit).is_ok_and(|c| c.trim_start().starts_with("gitdir:"))
 }
 
-/// Locate the git config for a work tree, following `.git` files used by
-/// worktrees and submodules (`gitdir:` + `commondir`).
-fn git_config_path(root: &Path) -> Option<PathBuf> {
+/// Resolve the git directory for a work tree (follows `.git` files used by worktrees/submodules).
+fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     let dotgit = root.join(".git");
-    let git_dir = if dotgit.is_dir() {
-        dotgit
+    if dotgit.is_dir() {
+        Some(dotgit)
     } else {
         let content = fs::read_to_string(&dotgit).ok()?;
         let rel = content.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
         let p = PathBuf::from(rel);
-        if p.is_absolute() { p } else { root.join(p) }
-    };
+        Some(if p.is_absolute() { p } else { root.join(p) })
+    }
+}
+
+/// Locate the git config for a work tree, following `.git` files used by
+/// worktrees and submodules (`gitdir:` + `commondir`).
+fn git_config_path(root: &Path) -> Option<PathBuf> {
+    let git_dir = resolve_git_dir(root)?;
     let common = fs::read_to_string(git_dir.join("commondir"))
         .ok()
         .map(|c| {
@@ -225,6 +230,25 @@ fn git_config_path(root: &Path) -> Option<PathBuf> {
         .unwrap_or_else(|| git_dir.clone());
     let config = common.join("config");
     if config.is_file() { Some(config) } else { git_dir.join("config").is_file().then(|| git_dir.join("config")) }
+}
+
+/// Read the current branch name (or 8-char detached HEAD SHA) without spawning git.
+pub fn read_git_branch(git_root: &Path) -> Option<String> {
+    let git_dir = resolve_git_dir(git_root)?;
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if let Some(ref_path) = trimmed.strip_prefix("ref:") {
+        let ref_name = ref_path.trim();
+        if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
+            let branch = branch.trim();
+            return (!branch.is_empty()).then(|| branch.to_string());
+        }
+        return (!ref_name.is_empty()).then(|| ref_name.to_string());
+    }
+    if trimmed.len() >= 8 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(trimmed[..8].to_ascii_lowercase());
+    }
+    None
 }
 
 /// Read `remote.origin.url` (falling back to the first remote URL) by parsing
@@ -431,5 +455,19 @@ pub(crate) mod tests {
         assert!(!is_valid_repo_id("Proj__1234abcd"));
         assert!(!is_valid_repo_id("proj_1234abcd"));
         assert!(!is_valid_repo_id("proj__1234abcz"));
+    }
+
+    #[test]
+    fn reads_git_branch_and_detached_head() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("r");
+        fake_git(&repo, None);
+        assert_eq!(read_git_branch(&repo).as_deref(), Some("main"));
+
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/memory-v2\n").unwrap();
+        assert_eq!(read_git_branch(&repo).as_deref(), Some("feat/memory-v2"));
+
+        fs::write(repo.join(".git/HEAD"), "ABCDEF0123456789abcdef0123456789abcdef01\n").unwrap();
+        assert_eq!(read_git_branch(&repo).as_deref(), Some("abcdef01"));
     }
 }

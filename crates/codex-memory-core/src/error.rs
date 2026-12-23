@@ -21,6 +21,9 @@ pub enum CoreError {
 
     #[error("validation error: {0}")]
     Validation(String),
+
+    #[error("memory workspace is busy: {0}")]
+    WorkspaceBusy(String),
 }
 
 impl CoreError {

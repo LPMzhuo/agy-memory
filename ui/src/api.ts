@@ -1,8 +1,3 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
 import type {
   ConfigData,
   ConfigResponse,
@@ -17,13 +12,49 @@ import type {
   OpenDashboardPayload,
   OverviewData,
   RolloutDetail,
+  UpdateApplyResult,
+  UpdateChannel,
+  UpdateCheckResult,
 } from './types';
+
+const PROTOCOL_VERSION = '2026-01-26';
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const FALLBACK_NO_INPUT_MS = 400;
+const FALLBACK_AFTER_INPUT_MS = 5_000;
 
 type CallToolResultLike = {
   content?: Array<{ type?: string; text?: string }>;
   structuredContent?: unknown;
   isError?: boolean;
 };
+
+type HostContextLike = {
+  theme?: 'light' | 'dark';
+  styles?: {
+    variables?: Record<string, string | undefined>;
+  };
+};
+
+type PendingRequest = {
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer: number;
+};
+
+function applyDocumentTheme(theme: 'light' | 'dark'): void {
+  const root = document.documentElement;
+  root.setAttribute('data-theme', theme);
+  root.style.colorScheme = theme;
+}
+
+function applyHostStyleVariables(variables: Record<string, string | undefined>): void {
+  const root = document.documentElement;
+  for (const [key, value] of Object.entries(variables)) {
+    if (value !== undefined) {
+      root.style.setProperty(key, value);
+    }
+  }
+}
 
 function extractTextContent(result: CallToolResultLike): string {
   if (!Array.isArray(result.content)) return '';
@@ -62,95 +93,229 @@ function isOverviewData(val: unknown): val is OverviewData {
   );
 }
 
+function isListMemoriesResponse(val: unknown): val is ListMemoriesResponse {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    'items' in val &&
+    Array.isArray((val as { items?: unknown }).items) &&
+    'total' in val
+  );
+}
+
 export interface BridgeHandlers {
   onToolInput?: () => void;
-  onInitialOverview: (overview: OverviewData) => void;
+  onInitialOverview: (overview: OverviewData, initialMemories?: ListMemoriesResponse) => void;
   onFallbackLoad: () => void;
   onConnectError?: (err: Error) => void;
 }
 
+/**
+ * Lightweight, zero-dependency SEP-1865 MCP Apps postMessage bridge.
+ * Avoids bundling zod/v4, @modelcontextprotocol/client, jose, and
+ * eventsource-parser (~225 KB minified) plus ResizeObserver layout thrashing
+ * into the single-file HTML that Antigravity re-fetches on every view open.
+ */
 export class MemoryApiBridge {
-  readonly app: App;
+  private nextId = 1;
+  private pending = new Map<number | string, PendingRequest>();
+  private hostContext: HostContextLike = {};
   private initialResultReceived = false;
+  private toolInputReceived = false;
+  private fallbackTriggered = false;
   private connected = false;
-
-  constructor() {
-    this.app = new App({ name: 'agy-memory', version: '0.1.0' }, {});
-  }
+  private messageListener: ((event: MessageEvent) => void) | null = null;
+  private fallbackTimer: number | null = null;
 
   private applyHostTheme(
     theme?: 'light' | 'dark',
-    variables?: Parameters<typeof applyHostStyleVariables>[0],
+    variables?: Record<string, string | undefined>,
   ): void {
     if (theme) {
       applyDocumentTheme(theme);
-      document.documentElement.dataset.theme = theme;
     }
     if (variables) {
       applyHostStyleVariables(variables);
     }
   }
 
-  async connect(handlers: BridgeHandlers): Promise<void> {
-    // Register all handlers BEFORE calling app.connect() so no host notification is missed.
-    this.app.ontoolinput = () => {
-      handlers.onToolInput?.();
-    };
+  private post(message: Record<string, unknown>): void {
+    window.parent.postMessage(message, '*');
+  }
 
-    this.app.ontoolresult = (result) => {
-      const res = result as CallToolResultLike;
-      if (res.isError) {
-        const msg = extractTextContent(res) || '初始化工具执行失败';
-        handlers.onConnectError?.(new Error(msg));
+  private sendRequest(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  ): Promise<unknown> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP 请求超时 (${method})`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.post({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  private clearFallbackTimer(): void {
+    if (this.fallbackTimer !== null) {
+      window.clearTimeout(this.fallbackTimer);
+      this.fallbackTimer = null;
+    }
+  }
+
+  private scheduleFallback(delayMs: number, handlers: BridgeHandlers): void {
+    if (this.initialResultReceived || this.fallbackTriggered) return;
+    this.clearFallbackTimer();
+    this.fallbackTimer = window.setTimeout(() => {
+      this.fallbackTimer = null;
+      if (!this.initialResultReceived && !this.fallbackTriggered) {
+        this.fallbackTriggered = true;
+        handlers.onFallbackLoad();
+      }
+    }, delayMs);
+  }
+
+  private deliverInitialPayload(
+    payload: OpenDashboardPayload | OverviewData,
+    handlers: BridgeHandlers,
+  ): boolean {
+    if (typeof payload === 'object' && payload !== null && 'overview' in payload && isOverviewData(payload.overview)) {
+      this.initialResultReceived = true;
+      this.clearFallbackTimer();
+      const initialMemories = isListMemoriesResponse(payload.initial_memories)
+        ? payload.initial_memories
+        : undefined;
+      handlers.onInitialOverview(payload.overview, initialMemories);
+      return true;
+    }
+    if (isOverviewData(payload)) {
+      this.initialResultReceived = true;
+      this.clearFallbackTimer();
+      handlers.onInitialOverview(payload);
+      return true;
+    }
+    return false;
+  }
+
+  async connect(handlers: BridgeHandlers): Promise<void> {
+    if (this.messageListener) {
+      window.removeEventListener('message', this.messageListener);
+    }
+
+    // Register listener BEFORE sending ui/initialize so no host notification is missed.
+    this.messageListener = (event: MessageEvent) => {
+      if (event.source !== window.parent) return;
+      const data = event.data;
+      if (!data || typeof data !== 'object' || data.jsonrpc !== '2.0') return;
+
+      // JSON-RPC response to an outgoing request
+      if (data.id !== undefined && !('method' in data)) {
+        const entry = this.pending.get(data.id as number | string);
+        if (!entry) return;
+        this.pending.delete(data.id as number | string);
+        window.clearTimeout(entry.timer);
+        if (data.error && typeof data.error === 'object') {
+          const msg =
+            typeof data.error.message === 'string' && data.error.message
+              ? data.error.message
+              : `JSON-RPC error ${String(data.error.code ?? '')}`;
+          entry.reject(new Error(msg));
+        } else {
+          entry.resolve(data.result);
+        }
         return;
       }
-      const sc = res.structuredContent as OpenDashboardPayload | OverviewData | undefined;
-      if (sc && typeof sc === 'object' && 'overview' in sc && isOverviewData(sc.overview)) {
-        this.initialResultReceived = true;
-        handlers.onInitialOverview(sc.overview);
+
+      const method = typeof data.method === 'string' ? data.method : '';
+      if (!method) return;
+
+      // Incoming JSON-RPC request from host
+      if (data.id !== undefined) {
+        if (method === 'ping') {
+          this.post({ jsonrpc: '2.0', id: data.id, result: {} });
+        } else {
+          this.post({
+            jsonrpc: '2.0',
+            id: data.id,
+            error: { code: -32601, message: `Method not found: ${method}` },
+          });
+        }
         return;
       }
-      if (isOverviewData(sc)) {
-        this.initialResultReceived = true;
-        handlers.onInitialOverview(sc);
-        return;
-      }
-      const text = extractTextContent(res);
-      if (text) {
-        try {
-          const parsed = JSON.parse(text) as OpenDashboardPayload | OverviewData;
-          if (parsed && typeof parsed === 'object' && 'overview' in parsed && isOverviewData(parsed.overview)) {
-            this.initialResultReceived = true;
-            handlers.onInitialOverview(parsed.overview);
+
+      // Incoming JSON-RPC notifications from host
+      const params = (data.params && typeof data.params === 'object' ? data.params : {}) as Record<string, unknown>;
+      switch (method) {
+        case 'ui/notifications/tool-input': {
+          this.toolInputReceived = true;
+          handlers.onToolInput?.();
+          if (this.connected) {
+            this.scheduleFallback(FALLBACK_AFTER_INPUT_MS, handlers);
+          }
+          break;
+        }
+        case 'ui/notifications/tool-result': {
+          const res = params as CallToolResultLike;
+          if (res.isError) {
+            this.clearFallbackTimer();
+            const msg = extractTextContent(res) || '初始化工具执行失败';
+            handlers.onConnectError?.(new Error(msg));
             return;
           }
-          if (isOverviewData(parsed)) {
-            this.initialResultReceived = true;
-            handlers.onInitialOverview(parsed);
+          const sc = res.structuredContent as OpenDashboardPayload | OverviewData | undefined;
+          if (sc && this.deliverInitialPayload(sc, handlers)) {
+            return;
           }
-        } catch {
-          // ignore non-JSON summary text
+          const text = extractTextContent(res);
+          if (text) {
+            try {
+              const parsed = JSON.parse(text) as OpenDashboardPayload | OverviewData;
+              this.deliverInitialPayload(parsed, handlers);
+            } catch {
+              // ignore non-JSON summary text
+            }
+          }
+          break;
         }
+        case 'ui/notifications/host-context-changed': {
+          const ctx = params as HostContextLike;
+          this.hostContext = { ...this.hostContext, ...ctx };
+          this.applyHostTheme(ctx.theme, ctx.styles?.variables);
+          break;
+        }
+        default:
+          break;
       }
     };
 
-    this.app.onhostcontextchanged = (ctx) => {
-      this.applyHostTheme(ctx.theme, ctx.styles?.variables);
-    };
+    window.addEventListener('message', this.messageListener);
 
     try {
-      await this.app.connect();
-      this.connected = true;
-      const ctx = this.app.getHostContext();
-      this.applyHostTheme(ctx?.theme, ctx?.styles?.variables);
+      const initResult = (await this.sendRequest('ui/initialize', {
+        appCapabilities: {},
+        appInfo: { name: 'agy-memory', version: '0.1.0' },
+        protocolVersion: PROTOCOL_VERSION,
+      })) as { hostContext?: HostContextLike } | undefined;
 
-      // Fallback initial load if ontoolresult hasn't fired within 300ms after connect()
-      window.setTimeout(() => {
-        if (!this.initialResultReceived) {
-          handlers.onFallbackLoad();
-        }
-      }, 300);
+      if (initResult?.hostContext && typeof initResult.hostContext === 'object') {
+        this.hostContext = initResult.hostContext;
+        this.applyHostTheme(this.hostContext.theme, this.hostContext.styles?.variables);
+      }
+
+      this.post({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+      this.connected = true;
+
+      if (!this.initialResultReceived) {
+        this.scheduleFallback(
+          this.toolInputReceived ? FALLBACK_AFTER_INPUT_MS : FALLBACK_NO_INPUT_MS,
+          handlers,
+        );
+      }
     } catch (err) {
+      this.clearFallbackTimer();
       const error = err instanceof Error ? err : new Error(String(err));
       handlers.onConnectError?.(error);
     }
@@ -161,7 +326,7 @@ export class MemoryApiBridge {
   }
 
   private async call<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
-    const result = await this.app.callServerTool({
+    const result = await this.sendRequest('tools/call', {
       name,
       arguments: args,
     });
@@ -209,20 +374,14 @@ export class MemoryApiBridge {
   }
 
   mutateHandbook(params: MutateHandbookParams): Promise<MutateHandbookResponse> {
-    if (params.action === 'delete_rollout') {
-      const args: Record<string, unknown> = {
-        action: 'delete_rollout',
-        rel_path: params.rel_path,
-      };
-      if (params.also_soft_delete_engram !== undefined) {
-        args.also_soft_delete_engram = params.also_soft_delete_engram;
-      }
-      return this.call<MutateHandbookResponse>('ui_mutate_handbook', args);
+    const args: Record<string, unknown> = {
+      action: 'delete_rollout',
+      rel_path: params.rel_path,
+    };
+    if (params.also_soft_delete_engram !== undefined) {
+      args.also_soft_delete_engram = params.also_soft_delete_engram;
     }
-    return this.call<MutateHandbookResponse>('ui_mutate_handbook', {
-      action: 'revert_to_commit',
-      commit_sha: params.commit_sha,
-    });
+    return this.call<MutateHandbookResponse>('ui_mutate_handbook', args);
   }
 
   getConfig(): Promise<ConfigResponse> {
@@ -231,5 +390,23 @@ export class MemoryApiBridge {
 
   saveConfig(config: ConfigData): Promise<ConfigResponse> {
     return this.call<ConfigResponse>('ui_save_config', { config });
+  }
+
+  checkUpdate(params: { channel?: UpdateChannel; include_engram?: boolean } = {}): Promise<UpdateCheckResult> {
+    const args: Record<string, unknown> = {};
+    if (params.channel) args.channel = params.channel;
+    if (params.include_engram !== undefined) args.include_engram = params.include_engram;
+    return this.call<UpdateCheckResult>('ui_check_update', args);
+  }
+
+  applyUpdate(params: {
+    target: 'agy_memory' | 'engram';
+    channel?: UpdateChannel;
+    force?: boolean;
+  }): Promise<UpdateApplyResult> {
+    const args: Record<string, unknown> = { target: params.target };
+    if (params.channel) args.channel = params.channel;
+    if (params.force !== undefined) args.force = params.force;
+    return this.call<UpdateApplyResult>('ui_apply_update', args);
   }
 }

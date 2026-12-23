@@ -19,6 +19,7 @@ use codex_memory_core::storage::truncate_memory_summary;
 use serde_json::{Value, json};
 
 use crate::config::{Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
+use crate::engram::{CONSOLIDATED_TOPIC_PREFIX, EngramReader};
 use crate::repo_id::resolve_repo;
 use crate::sessions::count_backlog;
 use crate::state_db::{StateDb, now_rfc3339, parse_utc_timestamp};
@@ -166,7 +167,7 @@ pub fn evaluate_auto_consolidate(
             Ok(Some(db)) => {
                 let last_run = db.last_finished_run(repo_id).ok().flatten().and_then(|r| r.finished_at);
                 let in_flight = db
-                    .has_in_flight_run(ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
+                    .has_active_lease_for_scope(repo_id, ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
                     .unwrap_or(false);
                 let last_trigger = db.get_meta(&meta_key).ok().flatten();
                 (last_run, in_flight, last_trigger)
@@ -242,6 +243,11 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
         count_backlog(ctx, repo_id.as_deref(), current, BACKLOG_WINDOW_DAYS)
     };
     let auto_eval = evaluate_auto_consolidate(ctx, repo_id.as_deref(), backlog, is_subagent);
+
+    // Fire-and-forget background update check for root sessions (never awaited, never slows hook).
+    if !is_subagent && ctx.auto_update.auto_enabled && crate::updater::is_background_check_due(ctx) {
+        spawn_background_update();
+    }
 
     if global.is_none() && project.is_none() && !auto_eval.due {
         return Ok(json!({}));
@@ -322,6 +328,16 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     }
     msg.push_str("</agy-memory-context>");
     Ok(json!({ "injectSteps": [ { "systemMessage": { "systemMessage": msg } } ] }))
+}
+
+fn spawn_background_update() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["update", "--background"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
 }
 
 // -------------------------------------------------------------- PreToolUse
@@ -508,8 +524,25 @@ pub fn post_tool_use(input: &Value, ctx: &Ctx) -> Result<Value> {
         return Ok(json!({}));
     }
     let db = StateDb::open_with_timeout(&ctx.state_db_path(), std::time::Duration::from_millis(500))?;
+    let engram_reader = events
+        .iter()
+        .any(|e| e.kind == "engram" && e.item_key.starts_with("engram:") && e.item_key[7..].chars().all(|c| c.is_ascii_digit()))
+        .then(|| EngramReader::open(&ctx.engram_db_path()).ok().flatten())
+        .flatten();
     for ev in &events {
         db.record_usage(&ev.item_key, ev.kind, ev.repo_id.as_deref(), ctx.now)?;
+        // Multi-signal heat attribution: when a consolidated Engram observation is recalled,
+        // credit its paired `topic:<topic_key>` so active rollout summaries avoid 30-day expiry.
+        if ev.kind == "engram"
+            && let Some(id_str) = ev.item_key.strip_prefix("engram:")
+            && let Ok(obs_id) = id_str.parse::<i64>()
+            && let Some(reader) = engram_reader.as_ref()
+            && let Ok(Some(tk)) = reader.topic_key_for_id(obs_id)
+            && let Some(rest) = tk.strip_prefix(CONSOLIDATED_TOPIC_PREFIX)
+        {
+            let scope = rest.split('/').next().filter(|s| !s.is_empty());
+            let _ = db.record_usage(&format!("topic:{tk}"), "topic", scope, ctx.now);
+        }
     }
     Ok(json!({}))
 }

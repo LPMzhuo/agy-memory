@@ -58,6 +58,7 @@ export interface OverviewData {
 
 export interface OpenDashboardPayload {
   overview: OverviewData;
+  initial_memories?: ListMemoriesResponse;
 }
 
 export type MemorySortBy = 'usage' | 'created' | 'updated';
@@ -182,11 +183,28 @@ export interface RolloutSummaryItem {
   paired_engram_topic: string | null;
 }
 
-export interface GitCommitItem {
+export interface BaselineInfo {
   sha: string;
   short_sha: string;
   date: string;
   message: string;
+  dirty_files_count: number;
+}
+
+export interface ConsolidationRunItem {
+  run_id: string;
+  started_at: string | null;
+  finished_at: string | null;
+  repo_id: string | null;
+  status: string;
+  duration_ms: number | null;
+  sessions_processed: number;
+  extracted_count: number | null;
+  noop_count: number | null;
+  failed_count: number | null;
+  engram_synced: number;
+  commit_sha: string | null;
+  error_message: string | null;
 }
 
 export interface HandbooksResponse {
@@ -195,7 +213,8 @@ export interface HandbooksResponse {
   memory_summary: HandbookSummaryDoc;
   memory_md: HandbookMemoryMdDoc;
   rollouts: RolloutSummaryItem[];
-  commits: GitCommitItem[];
+  baseline: BaselineInfo | null;
+  runs: ConsolidationRunItem[];
 }
 
 export interface RolloutDetail {
@@ -209,22 +228,58 @@ export interface RolloutDetail {
   paired_engram_topic: string | null;
 }
 
-export type MutateHandbookParams =
-  | {
-      action: 'delete_rollout';
-      rel_path: string;
-      also_soft_delete_engram?: boolean;
-    }
-  | {
-      action: 'revert_to_commit';
-      commit_sha: string;
-    };
+export type MutateHandbookParams = {
+  action: 'delete_rollout';
+  rel_path: string;
+  also_soft_delete_engram?: boolean;
+};
 
 export interface MutateHandbookResponse {
   ok: boolean;
   action: string;
   commit_sha: string | null;
   engram_soft_deleted: number;
+  stage1_deleted: number;
+  message: string;
+}
+
+export type UpdateChannel = 'stable' | 'beta';
+
+export interface UpdateConfigData {
+  auto_enabled: boolean;
+  channel: UpdateChannel;
+  check_interval_hours: number;
+}
+
+export interface ComponentUpdateInfo {
+  current_version: string | null;
+  latest_version: string | null;
+  latest_tag: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  release_notes: string | null;
+  error: string | null;
+}
+
+export interface UpdateCheckResult {
+  channel: string;
+  repo: string;
+  checked_at: string;
+  agy_memory: ComponentUpdateInfo;
+  engram: ComponentUpdateInfo | null;
+  last_update_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+}
+
+export interface UpdateApplyResult {
+  ok: boolean;
+  target: string;
+  updated: boolean;
+  previous_version: string | null;
+  installed_version: string | null;
+  tag: string | null;
+  rolled_back: boolean;
   message: string;
 }
 
@@ -238,6 +293,7 @@ export interface ConfigData {
   manual_consolidate: {
     model: string;
   };
+  update: UpdateConfigData;
 }
 
 export interface EnvOverrideInfo {
@@ -265,5 +321,10 @@ export const DEFAULT_CONFIG: ConfigData = {
   },
   manual_consolidate: {
     model: 'Gemini Helium (Medium)',
+  },
+  update: {
+    auto_enabled: true,
+    channel: 'stable',
+    check_interval_hours: 24,
   },
 };

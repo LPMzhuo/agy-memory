@@ -139,11 +139,15 @@ Expected `agy plugin list` components: `1 skill, 1 rule, 2 MCP servers, 1 hook` 
   ```
 - **Real-time recall & save**: Automatic via `rules/AGENTS.md` and the `engram` MCP server during normal Antigravity sessions.
 - **Consolidate recent sessions**: Run `/consolidate-memory` in Antigravity (default window: last `7` days, up to `20` sessions). Pass `--no-engram-sync` during `finalize` if you only want local Markdown updates.
-- **Audit or roll back handbook changes**:
+- **Strict validation & single-commit baseline**: `finalize` strictly validates `v1` + 4 required headings + whitelist paths + zero symlinks + token/char budgets (never silently truncates; restores previous valid baseline on failure) and resets `~/.agy-memory/.git` to a single commit so deleted memories never linger in git history.
+- **Audit or check status**:
   ```bash
-  git -C ~/.agy-memory log --oneline -n 10
-  git -C ~/.agy-memory diff HEAD~1
+  /usr/local/bin/agy-memory status --cwd . --json
+  /usr/local/bin/agy-memory update --check --target all
+  /usr/local/bin/agy-memory update --target agy_memory
+  /usr/local/bin/agy-memory update --target engram
   ```
+- **Background & one-click updates**: supports `stable` / `beta` channels via `~/.agy-memory/config.json` (`update.{auto_enabled,channel,check_interval_hours}` or `AGY_MEMORY_AUTO_UPDATE` / `AGY_MEMORY_UPDATE_CHANNEL`), SHA-256 verification, anti-retag checks, smoke tests, and automatic rollback on failure. GitHub Actions (`.github/workflows/release.yml`) publishes `linux-x86_64` and `darwin-arm64` archives plus `SHA256SUMS.txt` on `v*` tags.
 - **Isolate Engram database (optional)**: Set `ENGRAM_DATA_DIR` in `mcp_config.json` or your shell environment; by default `~/.engram/engram.db` is shared cleanly across local agents.
 
 ## Upstream Codex Memory Sync

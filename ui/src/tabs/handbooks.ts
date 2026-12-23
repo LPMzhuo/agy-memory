@@ -1,4 +1,4 @@
-import type { GitCommitItem, HandbooksResponse, RolloutSummaryItem } from '../types';
+import type { ConsolidationRunItem, HandbooksResponse, RolloutSummaryItem } from '../types';
 import {
   budgetTone,
   escapeHtml,
@@ -15,7 +15,6 @@ export interface HandbooksTabCallbacks {
   onSelectScope: (scope: string) => void;
   onPreviewRollout: (relPath: string) => void;
   onDeleteRollout: (item: RolloutSummaryItem) => void;
-  onRevertCommit: (commit: GitCommitItem) => void;
 }
 
 export interface HandbooksViewModel {
@@ -31,7 +30,7 @@ export class HandbooksTabView {
   private summaryRaw = false;
   private memoryMdCollapsed = false;
   private memoryMdRaw = false;
-  private gitCollapsed = false;
+  private auditCollapsed = false;
   private lastVm: HandbooksViewModel | null = null;
 
   constructor(callbacks: HandbooksTabCallbacks) {
@@ -281,62 +280,52 @@ export class HandbooksTabView {
             }
           </div>
 
-          <!-- Git history -->
+          <!-- Consolidation audit log + single-commit baseline -->
           <div class="doc-card">
             <div class="doc-card-header">
               <div class="doc-card-title-group">
                 ${ICONS.git}
-                <span class="doc-card-title">~/.agy-memory Git 版本历史</span>
-                <span class="badge badge-neutral">最近 ${formatNumber(data.commits.length)} 条</span>
+                <span class="doc-card-title">整理运行审计日志</span>
+                <span class="badge badge-neutral">最近 ${formatNumber(data.runs.length)} 条</span>
+                ${
+                  data.baseline
+                    ? `<span class="badge badge-success mono" title="${escapeHtml(data.baseline.message)}">基线 ${escapeHtml(
+                        data.baseline.short_sha,
+                      )}</span>`
+                    : `<span class="badge badge-neutral">暂无基线</span>`
+                }
+                ${
+                  data.baseline && data.baseline.dirty_files_count > 0
+                    ? `<span class="badge badge-warning">待清理变更 ${formatNumber(
+                        data.baseline.dirty_files_count,
+                      )} 项</span>`
+                    : ''
+                }
               </div>
               <div class="doc-card-tools">
-                <button type="button" class="btn btn-sm btn-ghost" data-toggle-git>
-                  ${this.gitCollapsed ? '展开' : '折叠'}
+                <button type="button" class="btn btn-sm btn-ghost" data-toggle-audit>
+                  ${this.auditCollapsed ? '展开' : '折叠'}
                 </button>
               </div>
             </div>
             ${
-              this.gitCollapsed
+              this.auditCollapsed
                 ? ''
-                : data.commits.length === 0
-                  ? `<div class="doc-card-body"><div class="muted">暂无 Git 提交历史。</div></div>`
+                : data.runs.length === 0
+                  ? `<div class="doc-card-body"><div class="muted">暂无整理运行记录（单基线提交模式，成功整理后自动重置为单 commit 防止历史隐私残留）。</div></div>`
                   : `<div class="table-scroll">
                       <table class="data-table">
                         <thead>
                           <tr>
-                            <th>Commit</th>
-                            <th>时间</th>
-                            <th>提交说明</th>
-                            <th class="col-actions">操作</th>
+                            <th>运行 / 仓库</th>
+                            <th>状态</th>
+                            <th>时间 / 耗时</th>
+                            <th>统计 (提取/跳过/失败)</th>
+                            <th>详情 / 错误</th>
                           </tr>
                         </thead>
                         <tbody>
-                          ${data.commits
-                            .map(
-                              (c, idx) => `
-                              <tr>
-                                <td>
-                                  <span class="badge badge-neutral mono" title="${escapeHtml(c.sha)}">${escapeHtml(
-                                    c.short_sha,
-                                  )}</span>
-                                  ${idx === 0 ? `<span class="badge badge-success" style="margin-left:4px;">当前</span>` : ''}
-                                </td>
-                                <td class="cell-time" title="${escapeHtml(c.date)}">${escapeHtml(
-                                  formatLocalTime(c.date),
-                                )}</td>
-                                <td>${escapeHtml(c.message)}</td>
-                                <td class="col-actions">
-                                  <button
-                                    type="button"
-                                    class="btn btn-sm"
-                                    data-git-revert="${escapeHtml(c.sha)}"
-                                    ${idx === 0 ? 'disabled title="已是当前最新版本"' : ''}
-                                  >${ICONS.restore}安全回滚</button>
-                                </td>
-                              </tr>
-                            `,
-                            )
-                            .join('')}
+                          ${data.runs.map((r) => this.renderRunRow(r)).join('')}
                         </tbody>
                       </table>
                     </div>`
@@ -347,6 +336,49 @@ export class HandbooksTabView {
     `;
 
     this.bindEvents(data);
+  }
+
+  private renderRunRow(r: ConsolidationRunItem): string {
+    const statusBadge =
+      r.status === 'finished'
+        ? `<span class="badge badge-success">成功</span>`
+        : r.status === 'failed'
+          ? `<span class="badge badge-danger">失败</span>`
+          : `<span class="badge badge-info">${escapeHtml(r.status)}</span>`;
+    const durationText =
+      r.duration_ms !== null && r.duration_ms >= 0
+        ? r.duration_ms >= 1000
+          ? `${(r.duration_ms / 1000).toFixed(1)}s`
+          : `${r.duration_ms}ms`
+        : '—';
+    const countsText =
+      r.extracted_count !== null || r.noop_count !== null || r.failed_count !== null
+        ? `${r.extracted_count ?? 0} / ${r.noop_count ?? 0} / ${r.failed_count ?? 0}`
+        : `共 ${r.sessions_processed} 会话`;
+    const detailText = r.error_message
+      ? `<span style="color:var(--danger,#dc2626);" title="${escapeHtml(r.error_message)}">${escapeHtml(
+          r.error_message.slice(0, 120),
+        )}</span>`
+      : r.commit_sha
+        ? `<span class="mono muted">基线 ${escapeHtml(r.commit_sha.slice(0, 7))} · Engram +${r.engram_synced}</span>`
+        : `<span class="muted">Engram +${r.engram_synced}</span>`;
+    const ts = r.finished_at || r.started_at || '';
+    return `
+      <tr>
+        <td>
+          <div class="cell-title-wrap">
+            <span class="cell-title mono">${escapeHtml(r.run_id)}</span>
+            <span class="cell-sub mono">${escapeHtml(r.repo_id || 'global')}</span>
+          </div>
+        </td>
+        <td>${statusBadge}</td>
+        <td class="cell-time" title="${escapeHtml(ts)}">${escapeHtml(formatLocalTime(ts))} · ${escapeHtml(
+          durationText,
+        )}</td>
+        <td class="mono">${escapeHtml(countsText)}</td>
+        <td>${detailText}</td>
+      </tr>
+    `;
   }
 
   private bindEvents(data: HandbooksResponse): void {
@@ -383,8 +415,8 @@ export class HandbooksTabView {
       });
     });
 
-    this.container.querySelector('[data-toggle-git]')?.addEventListener('click', () => {
-      this.gitCollapsed = !this.gitCollapsed;
+    this.container.querySelector('[data-toggle-audit]')?.addEventListener('click', () => {
+      this.auditCollapsed = !this.auditCollapsed;
       if (this.lastVm) this.update(this.lastVm);
     });
 
@@ -410,14 +442,6 @@ export class HandbooksTabView {
         e.stopPropagation();
         const item = rolloutMap.get(btn.dataset.rolloutDelete || '');
         if (item) this.callbacks.onDeleteRollout(item);
-      });
-    });
-
-    const commitMap = new Map(data.commits.map((c) => [c.sha, c]));
-    this.container.querySelectorAll<HTMLButtonElement>('[data-git-revert]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const commit = commitMap.get(btn.dataset.gitRevert || '');
-        if (commit) this.callbacks.onRevertCommit(commit);
       });
     });
   }

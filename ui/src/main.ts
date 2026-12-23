@@ -10,7 +10,6 @@ import type {
   ActiveTab,
   ConfigData,
   ConfigResponse,
-  GitCommitItem,
   HandbooksResponse,
   ListMemoriesResponse,
   MemoryDetail,
@@ -18,8 +17,10 @@ import type {
   OverviewData,
   RolloutDetail,
   RolloutSummaryItem,
+  UpdateChannel,
+  UpdateCheckResult,
 } from './types';
-import { escapeHtml, formatLocalTime, formatNumber, ICONS } from './utils';
+import { escapeHtml, formatNumber, ICONS } from './utils';
 
 class AgyMemoryApp {
   private readonly bridge = new MemoryApiBridge();
@@ -64,6 +65,9 @@ class AgyMemoryApp {
   private configLoading = false;
   private configSaving = false;
   private configError: string | null = null;
+  private updateCheck: UpdateCheckResult | null = null;
+  private checkingUpdate = false;
+  private updatingTarget: 'agy_memory' | 'engram' | null = null;
 
   // DOM slots
   private rootEl: HTMLElement | null = null;
@@ -217,14 +221,17 @@ class AgyMemoryApp {
       onDeleteRollout: (item) => {
         this.confirmDeleteRollout(item);
       },
-      onRevertCommit: (commit) => {
-        this.confirmRevertCommit(commit);
-      },
     });
 
     this.configTab = new ConfigTabView({
       onSave: async (cfg) => {
         await this.saveConfig(cfg);
+      },
+      onCheckUpdate: async (channel) => {
+        await this.checkForUpdates(channel);
+      },
+      onApplyUpdate: async (target, channel) => {
+        await this.applyUpdate(target, channel);
       },
       onResetDefaults: () => {
         this.toast.show('已填入默认配置，请点击「保存配置」写入磁盘', 'info', 2800);
@@ -241,12 +248,19 @@ class AgyMemoryApp {
       onToolInput: () => {
         this.setStatus('loading', '正在载入面板…');
       },
-      onInitialOverview: (overview) => {
+      onInitialOverview: (overview, initialMemories) => {
         this.overview = overview;
         this.setStatus('ready', `${formatNumber(overview.active_memories)} 条有效记忆`);
-        this.renderActiveTab();
-        // Immediately fetch Tab 1 memory list via app.callServerTool
-        void this.loadMemories();
+        if (initialMemories) {
+          this.listResponse = initialMemories;
+          this.listLoading = false;
+          this.listError = null;
+          this.renderActiveTab();
+        } else {
+          this.renderActiveTab();
+          // Compatibility fallback for older backends without initial_memories
+          void this.loadMemories();
+        }
       },
       onFallbackLoad: () => {
         void this.loadInitialFallback();
@@ -405,6 +419,9 @@ class AgyMemoryApp {
       loading: this.configLoading,
       saving: this.configSaving,
       error: this.configError,
+      updateCheck: this.updateCheck,
+      checkingUpdate: this.checkingUpdate,
+      updatingTarget: this.updatingTarget,
     });
   }
 
@@ -753,7 +770,7 @@ class AgyMemoryApp {
       icon: ICONS.warning,
       bodyHtml: `
         <p style="margin:0;">确定删除归档文件 <span class="mono">${escapeHtml(item.rel_path)}</span> 吗？</p>
-        <p style="margin:0;" class="muted">删除后将自动在 <span class="mono">~/.agy-memory</span> 生成一条 Git 提交，可随时通过下方 Git 历史安全回滚。</p>
+        <p style="margin:0;" class="muted">删除后将同步移除 <span class="mono">stage1_outputs</span> 记录，并在下次记忆整理时通过差异检查自动清理 <span class="mono">MEMORY.md</span> / <span class="mono">memory_summary.md</span> 中的关联引用。</p>
         <label class="checkbox-row">
           <input type="checkbox" data-del-paired ${hasPaired ? 'checked' : ''} />
           <div>
@@ -792,55 +809,6 @@ class AgyMemoryApp {
             res.engram_soft_deleted > 0 ? `，并软删 ${res.engram_soft_deleted} 条配对 Engram 摘要` : '';
           const shaText = res.commit_sha ? ` (${res.commit_sha.slice(0, 7)})` : '';
           this.toast.show(`已删除 ${item.filename}${shaText}${extraEngram}`, 'success', 4500);
-          await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOverview()]);
-        } catch (err) {
-          this.toast.show(err instanceof Error ? err.message : String(err), 'error');
-        }
-      },
-    });
-  }
-
-  private confirmRevertCommit(commit: GitCommitItem): void {
-    this.modal.open({
-      title: '安全回滚双层手册',
-      icon: ICONS.git,
-      bodyHtml: `
-        <p style="margin:0;">确定将 <span class="mono">global/</span> 与 <span class="mono">projects/</span> 恢复至以下历史快照吗？</p>
-        <div class="meta-grid">
-          <div class="meta-item">
-            <span class="meta-key">目标 Commit</span>
-            <span class="meta-val mono">${escapeHtml(commit.short_sha)}</span>
-          </div>
-          <div class="meta-item">
-            <span class="meta-key">提交时间</span>
-            <span class="meta-val">${escapeHtml(formatLocalTime(commit.date, true))}</span>
-          </div>
-          <div class="meta-item" style="grid-column: 1 / -1;">
-            <span class="meta-key">提交说明</span>
-            <span class="meta-val">${escapeHtml(commit.message)}</span>
-          </div>
-        </div>
-        <p style="margin:0;" class="muted">本操作会创建一条新的正向提交（<span class="mono">revert: restore memory handbooks to ${escapeHtml(
-          commit.short_sha,
-        )}</span>），不会执行 <span class="mono">git reset --hard</span>，所有历史均可继续回溯。</p>
-      `,
-      actions: [
-        { id: 'cancel', label: '取消' },
-        { id: 'revert', label: '确认安全回滚', variant: 'primary' },
-      ],
-      onAction: async (choice) => {
-        if (choice !== 'revert') return;
-        try {
-          const res = await this.bridge.mutateHandbook({
-            action: 'revert_to_commit',
-            commit_sha: commit.sha,
-          });
-          if (!res.ok) {
-            this.toast.show(res.message || '回滚失败', 'warning');
-            return;
-          }
-          const newSha = res.commit_sha ? `，新提交 ${res.commit_sha.slice(0, 7)}` : '';
-          this.toast.show(`已安全回滚至 ${commit.short_sha}${newSha}`, 'success', 4500);
           await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOverview()]);
         } catch (err) {
           this.toast.show(err instanceof Error ? err.message : String(err), 'error');
@@ -889,6 +857,46 @@ class AgyMemoryApp {
       this.configSaving = false;
       if (this.activeTab === 'config') this.renderActiveTab();
       this.toast.show(`保存配置失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5000);
+    }
+  }
+
+  private async checkForUpdates(channel: UpdateChannel): Promise<void> {
+    this.checkingUpdate = true;
+    if (this.activeTab === 'config') this.renderActiveTab();
+    try {
+      const res = await this.bridge.checkUpdate({ channel, include_engram: true });
+      this.updateCheck = res;
+      this.checkingUpdate = false;
+      if (this.activeTab === 'config') this.renderActiveTab();
+      if (res.agy_memory.error) {
+        this.toast.show(`检查更新失败：${res.agy_memory.error}`, 'warning', 4500);
+      } else if (res.agy_memory.update_available) {
+        this.toast.show(`发现 agy-memory 新版本 ${res.agy_memory.latest_tag || res.agy_memory.latest_version}`, 'info', 4500);
+      } else {
+        this.toast.show('agy-memory 当前已是最新版本', 'success', 2600);
+      }
+    } catch (err) {
+      this.checkingUpdate = false;
+      if (this.activeTab === 'config') this.renderActiveTab();
+      this.toast.show(`检查更新失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5000);
+    }
+  }
+
+  private async applyUpdate(target: 'agy_memory' | 'engram', channel: UpdateChannel): Promise<void> {
+    this.updatingTarget = target;
+    if (this.activeTab === 'config') this.renderActiveTab();
+    try {
+      const res = await this.bridge.applyUpdate({ target, channel });
+      this.updatingTarget = null;
+      if (this.activeTab === 'config') this.renderActiveTab();
+      this.toast.show(res.message, res.ok ? 'success' : 'error', 5500);
+      if (res.ok && res.updated) {
+        void this.checkForUpdates(channel);
+      }
+    } catch (err) {
+      this.updatingTarget = null;
+      if (this.activeTab === 'config') this.renderActiveTab();
+      this.toast.show(`更新失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5500);
     }
   }
 }

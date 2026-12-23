@@ -14,6 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_UNUSED_DAYS: u32 = 30;
+pub const DEFAULT_GLOBAL_MAX_UNUSED_DAYS: u32 = 180;
 pub const DEFAULT_MAX_SELECTED: usize = 64;
 
 /// Tunable limits for Phase 2 input selection.
@@ -80,7 +81,7 @@ pub fn select_phase2_memories(
 
     for record in records {
         let effective_activity = effective_activity_at(record);
-        if effective_activity < cutoff {
+        if !record.pinned && effective_activity < cutoff {
             pruned.push(PrunedRecord {
                 record: record.clone(),
                 reason: PruneReason::InactiveOverLimit,
@@ -91,8 +92,9 @@ pub fn select_phase2_memories(
     }
 
     eligible.sort_by(|a, b| {
-        b.usage_count
-            .cmp(&a.usage_count)
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.usage_count.cmp(&a.usage_count))
             .then_with(|| effective_activity_at(b).cmp(&effective_activity_at(a)))
             .then_with(|| b.source_updated_at.cmp(&a.source_updated_at))
             .then_with(|| a.thread_id.cmp(&b.thread_id))
@@ -144,7 +146,55 @@ mod tests {
             git_branch: None,
             usage_count,
             last_usage: last_usage_days_ago.map(|d| now - Duration::days(d)),
+            pinned: false,
         }
+    }
+
+    #[test]
+    fn pinned_records_exempt_from_staleness_and_capacity_pruning() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let mut pinned_old = make_record("pinned-old", 90, 0, None, now);
+        pinned_old.pinned = true;
+        let records = vec![
+            pinned_old,
+            make_record("unpinned-hot", 2, 10, Some(1), now),
+            make_record("unpinned-stale", 90, 0, None, now),
+        ];
+
+        let policy = SelectionPolicy {
+            max_selected: 1,
+            max_unused_days: DEFAULT_MAX_UNUSED_DAYS,
+        };
+        let res = select_phase2_memories(&records, now, policy);
+        assert_eq!(res.selected.len(), 1);
+        assert_eq!(res.selected[0].thread_id, "pinned-old");
+        assert!(
+            res.pruned
+                .iter()
+                .any(|p| p.record.thread_id == "unpinned-stale" && p.reason == PruneReason::InactiveOverLimit)
+        );
+        assert!(
+            res.pruned
+                .iter()
+                .any(|p| p.record.thread_id == "unpinned-hot" && p.reason == PruneReason::ExceededCapacity)
+        );
+    }
+
+    #[test]
+    fn global_policy_retains_entries_up_to_180_days() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let records = vec![
+            make_record("mid-age", 100, 0, None, now),
+            make_record("too-old", 200, 0, None, now),
+        ];
+        let policy = SelectionPolicy {
+            max_selected: DEFAULT_MAX_SELECTED,
+            max_unused_days: DEFAULT_GLOBAL_MAX_UNUSED_DAYS,
+        };
+        let res = select_phase2_memories(&records, now, policy);
+        assert_eq!(res.selected.len(), 1);
+        assert_eq!(res.selected[0].thread_id, "mid-age");
+        assert_eq!(res.inactive_pruned_thread_ids(), vec!["too-old"]);
     }
 
     #[test]

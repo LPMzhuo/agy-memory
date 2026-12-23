@@ -197,6 +197,47 @@ impl EngramReader {
         let filter = if self.cols.contains("deleted_at") { "WHERE deleted_at IS NULL" } else { "" };
         Ok(self.conn.query_row(&format!("SELECT COUNT(*) FROM observations {filter}"), [], |r| r.get(0))?)
     }
+
+    /// Fast primary-key lookup of an observation's `topic_key` (used by PostToolUse heat attribution).
+    pub fn topic_key_for_id(&self, id: i64) -> Result<Option<String>> {
+        if !self.cols.contains("topic_key") {
+            return Ok(None);
+        }
+        let mut sql = "SELECT topic_key FROM observations WHERE id = ?1".to_string();
+        if self.cols.contains("deleted_at") {
+            sql.push_str(" AND deleted_at IS NULL");
+        }
+        let res = self.conn.query_row(&sql, [id], |r| text_col(r, 0));
+        match res {
+            Ok(v) => Ok(v.filter(|s| !s.trim().is_empty())),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Returns all active pinned `consolidated/*` topic keys so cold pruning skips them.
+    pub fn pinned_consolidated_topics(&self) -> Result<HashSet<String>> {
+        if !self.cols.contains("topic_key") || !self.cols.contains("pinned") {
+            return Ok(HashSet::new());
+        }
+        let mut filters = vec![
+            "pinned = 1".to_string(),
+            format!("topic_key LIKE '{CONSOLIDATED_TOPIC_PREFIX}%'"),
+        ];
+        if self.cols.contains("deleted_at") {
+            filters.push("deleted_at IS NULL".to_string());
+        }
+        let sql = format!("SELECT topic_key FROM observations WHERE {}", filters.join(" AND "));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| text_col(r, 0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            if let Some(tk) = row?.filter(|s| !s.trim().is_empty()) {
+                out.insert(tk);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Read a column as text whatever its storage class (Engram timestamps are

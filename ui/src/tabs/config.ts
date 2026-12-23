@@ -3,11 +3,15 @@ import {
   type ConfigData,
   type ConfigResponse,
   type EnvOverrideInfo,
+  type UpdateChannel,
+  type UpdateCheckResult,
 } from '../types';
-import { escapeHtml, ICONS } from '../utils';
+import { escapeHtml, formatLocalTime, ICONS } from '../utils';
 
 export interface ConfigTabCallbacks {
   onSave: (config: ConfigData) => Promise<void>;
+  onCheckUpdate: (channel: UpdateChannel) => Promise<void>;
+  onApplyUpdate: (target: 'agy_memory' | 'engram', channel: UpdateChannel) => Promise<void>;
   onResetDefaults?: () => void;
 }
 
@@ -16,6 +20,9 @@ export interface ConfigViewModel {
   loading: boolean;
   saving: boolean;
   error: string | null;
+  updateCheck: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  updatingTarget: 'agy_memory' | 'engram' | null;
 }
 
 const CUSTOM_SENTINEL = '__custom__';
@@ -24,16 +31,22 @@ function cloneConfig(c: ConfigData): ConfigData {
   return {
     auto_consolidate: { ...c.auto_consolidate },
     manual_consolidate: { ...c.manual_consolidate },
+    update: { ...(c.update ?? DEFAULT_CONFIG.update) },
   };
 }
 
 function configsEqual(a: ConfigData, b: ConfigData): boolean {
+  const au = a.update ?? DEFAULT_CONFIG.update;
+  const bu = b.update ?? DEFAULT_CONFIG.update;
   return (
     a.auto_consolidate.enabled === b.auto_consolidate.enabled &&
     a.auto_consolidate.model === b.auto_consolidate.model &&
     a.auto_consolidate.min_sessions === b.auto_consolidate.min_sessions &&
     a.auto_consolidate.max_hours === b.auto_consolidate.max_hours &&
-    a.manual_consolidate.model === b.manual_consolidate.model
+    a.manual_consolidate.model === b.manual_consolidate.model &&
+    au.auto_enabled === bu.auto_enabled &&
+    au.channel === bu.channel &&
+    au.check_interval_hours === bu.check_interval_hours
   );
 }
 
@@ -124,6 +137,8 @@ export class ConfigTabView {
       'AGY_MEMORY_AUTO_CONSOLIDATE_MAX_HOURS',
     );
     const ovManualModel = findOverride(overrides, 'manual_consolidate.model', 'AGY_MEMORY_MANUAL_MODEL');
+    const ovUpdateEnabled = findOverride(overrides, 'update.auto_enabled', 'AGY_MEMORY_AUTO_UPDATE');
+    const ovUpdateChannel = findOverride(overrides, 'update.channel', 'AGY_MEMORY_UPDATE_CHANNEL');
 
     const renderOverrideBadge = (ov: EnvOverrideInfo | null) =>
       ov
@@ -292,6 +307,63 @@ export class ConfigTabView {
           </div>
         </div>
 
+        <div class="config-card">
+          <h3 class="config-section-title">自动更新与版本（关于与更新）</h3>
+
+          <div class="form-row">
+            <label class="form-label">
+              <span>后台自动检查并更新</span>
+              <span class="form-hint">SessionStart 按冷却周期静默拉取 GitHub Releases 并自动校验/回滚</span>
+            </label>
+            <div class="form-control">
+              <label class="switch">
+                <input type="checkbox" data-cfg-update-enabled ${this.draft.update.auto_enabled ? 'checked' : ''} />
+                <span class="switch-track"></span>
+                <span>${this.draft.update.auto_enabled ? '已开启' : '仅手动检查'}</span>
+              </label>
+              ${renderOverrideBadge(ovUpdateEnabled)}
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label" for="cfg-update-channel">
+              <span>发布渠道</span>
+              <span class="form-hint">Stable 仅稳定版；Beta 含预发布版本</span>
+            </label>
+            <div class="form-control">
+              <select id="cfg-update-channel" class="select-input" data-cfg-update-channel style="min-width: 180px;">
+                <option value="stable" ${this.draft.update.channel === 'stable' ? 'selected' : ''}>Stable (稳定版)</option>
+                <option value="beta" ${this.draft.update.channel === 'beta' ? 'selected' : ''}>Beta (含预发布)</option>
+              </select>
+              ${renderOverrideBadge(ovUpdateChannel)}
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label" for="cfg-update-interval">
+              <span>后台检查间隔小时</span>
+              <span class="form-hint">控制自动检查冷却时间（&ge; 1 小时）</span>
+            </label>
+            <div class="form-control">
+              <div class="form-inline">
+                <input
+                  id="cfg-update-interval"
+                  type="number"
+                  min="1"
+                  step="1"
+                  class="text-input"
+                  data-cfg-update-interval
+                  value="${this.draft.update.check_interval_hours}"
+                  style="width: 110px;"
+                />
+                <span class="muted">小时</span>
+              </div>
+            </div>
+          </div>
+
+          ${this.renderUpdateStatus(vm)}
+        </div>
+
         <div class="config-footer">
           <span class="muted" style="font-size: 12px;">
             ${dirty ? '存在未保存的更改' : '当前表单与已保存配置一致'}
@@ -307,6 +379,82 @@ export class ConfigTabView {
     `;
 
     this.bindEvents(presets);
+  }
+
+  private renderUpdateStatus(vm: ConfigViewModel): string {
+    const chk = vm.updateCheck;
+    const busy = vm.checkingUpdate || vm.updatingTarget !== null;
+    const agy = chk?.agy_memory;
+    const eng = chk?.engram;
+    const summaryRows = chk
+      ? `
+        <div class="meta-grid" style="margin-top: 12px;">
+          <div class="meta-item">
+            <span class="meta-key">agy-memory 版本</span>
+            <span class="meta-val mono">
+              v${escapeHtml(agy?.current_version || '?')}
+              ${
+                agy?.update_available
+                  ? ` → <strong>${escapeHtml(agy.latest_tag || agy.latest_version || '')}</strong>`
+                  : agy?.error
+                    ? ` (检查失败)`
+                    : ` (已是最新)`
+              }
+            </span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-key">engram 依赖版本</span>
+            <span class="meta-val mono">
+              ${eng?.current_version ? `v${escapeHtml(eng.current_version)}` : '未检测到'}
+              ${
+                eng?.update_available
+                  ? ` → <strong>${escapeHtml(eng.latest_tag || eng.latest_version || '')}</strong>`
+                  : eng?.error
+                    ? ` (检查失败)`
+                    : eng
+                      ? ` (已是最新)`
+                      : ''
+              }
+            </span>
+          </div>
+          <div class="meta-item" style="grid-column: 1 / -1;">
+            <span class="meta-key">上次检查时间</span>
+            <span class="meta-val">${escapeHtml(formatLocalTime(chk.checked_at, true))}</span>
+          </div>
+          ${
+            agy?.error
+              ? `<div class="meta-item" style="grid-column: 1 / -1;"><span class="meta-key">agy-memory 错误</span><span class="meta-val" style="color:var(--danger,#dc2626);">${escapeHtml(
+                  agy.error,
+                )}</span></div>`
+              : ''
+          }
+          ${
+            agy?.release_notes
+              ? `<div class="meta-item" style="grid-column: 1 / -1;"><span class="meta-key">更新说明</span><span class="meta-val" style="white-space:pre-wrap;">${escapeHtml(
+                  agy.release_notes,
+                )}</span></div>`
+              : ''
+          }
+        </div>
+      `
+      : `<div class="muted" style="font-size:12px; margin-top:10px;">点击「检查更新」查询 sunstrikes/agy-memory 与 engram 最新 GitHub Release。</div>`;
+
+    return `
+      <div style="border-top: 1px solid var(--border, rgba(128,128,128,0.2)); padding-top: 12px; margin-top: 6px;">
+        <div class="row-actions" style="flex-wrap: wrap; gap: 8px;">
+          <button type="button" class="btn" data-upd-check ${busy ? 'disabled' : ''}>
+            ${vm.checkingUpdate ? '正在检查…' : '检查更新'}
+          </button>
+          <button type="button" class="btn btn-primary" data-upd-apply-agy ${busy ? 'disabled' : ''}>
+            ${vm.updatingTarget === 'agy_memory' ? '正在更新…' : '一键更新 agy-memory'}
+          </button>
+          <button type="button" class="btn" data-upd-apply-engram ${busy ? 'disabled' : ''}>
+            ${vm.updatingTarget === 'engram' ? '正在更新…' : '更新 engram 依赖'}
+          </button>
+        </div>
+        ${summaryRows}
+      </div>
+    `;
   }
 
   private bindEvents(presets: string[]): void {
@@ -370,6 +518,34 @@ export class ConfigTabView {
       this.syncDirtyText();
     });
 
+    this.container.querySelector<HTMLInputElement>('[data-cfg-update-enabled]')?.addEventListener('change', (e) => {
+      this.draft.update.auto_enabled = (e.target as HTMLInputElement).checked;
+      this.validationError = null;
+      this.render();
+    });
+
+    this.container.querySelector<HTMLSelectElement>('[data-cfg-update-channel]')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value;
+      this.draft.update.channel = val === 'beta' ? 'beta' : 'stable';
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-update-interval]')?.addEventListener('input', (e) => {
+      const num = Number((e.target as HTMLInputElement).value);
+      this.draft.update.check_interval_hours = Number.isFinite(num) ? Math.trunc(num) : 0;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector('[data-upd-check]')?.addEventListener('click', () => {
+      void this.callbacks.onCheckUpdate(this.draft.update.channel);
+    });
+    this.container.querySelector('[data-upd-apply-agy]')?.addEventListener('click', () => {
+      void this.callbacks.onApplyUpdate('agy_memory', this.draft.update.channel);
+    });
+    this.container.querySelector('[data-upd-apply-engram]')?.addEventListener('click', () => {
+      void this.callbacks.onApplyUpdate('engram', this.draft.update.channel);
+    });
+
     this.container.querySelector('[data-cfg-reset]')?.addEventListener('click', () => {
       this.draft = cloneConfig(DEFAULT_CONFIG);
       this.draftAutoCustom = !presets.includes(this.draft.auto_consolidate.model);
@@ -402,6 +578,11 @@ export class ConfigTabView {
         this.render();
         return;
       }
+      if (!Number.isInteger(this.draft.update.check_interval_hours) || this.draft.update.check_interval_hours < 1) {
+        this.validationError = '后台检查间隔小时必须为不小于 1 的整数。';
+        this.render();
+        return;
+      }
       this.validationError = null;
       void this.callbacks.onSave({
         auto_consolidate: {
@@ -412,6 +593,11 @@ export class ConfigTabView {
         },
         manual_consolidate: {
           model: manualModel,
+        },
+        update: {
+          auto_enabled: this.draft.update.auto_enabled,
+          channel: this.draft.update.channel,
+          check_interval_hours: this.draft.update.check_interval_hours,
         },
       });
     });

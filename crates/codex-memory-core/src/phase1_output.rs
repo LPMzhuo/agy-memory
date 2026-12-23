@@ -111,6 +111,9 @@ pub struct Stage1Record {
     pub usage_count: u64,
     #[serde(default)]
     pub last_usage: Option<DateTime<Utc>>,
+    /// When `true` (e.g. paired Engram summary is pinned), exempt from cold pruning.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Returns the JSON Schema describing `Phase1Output` (Codex V1 contract + optional dual-layer `global_raw_memory`).

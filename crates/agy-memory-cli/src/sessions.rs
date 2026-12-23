@@ -96,11 +96,22 @@ pub fn eligible_sessions(
     out
 }
 
-/// Cheap backlog count for the SessionStart hint.
-pub fn count_backlog(ctx: &Ctx, target_repo: Option<&str>, current: Option<&str>, days: i64) -> usize {
-    let rows = load_session_rows(ctx);
+/// Cheap backlog count reusing already-loaded `state.db` session rows.
+pub fn count_backlog_with_rows(
+    ctx: &Ctx,
+    rows: &HashMap<String, SessionRow>,
+    target_repo: Option<&str>,
+    current: Option<&str>,
+    days: i64,
+) -> usize {
     let index = load_index(ctx);
     let mut opts = EligibilityOpts::new(days, ctx.now);
     opts.current_conversation = current.map(str::to_string);
-    eligible_sessions(ctx, &rows, &index, target_repo, &opts, usize::MAX, false).len()
+    eligible_sessions(ctx, rows, &index, target_repo, &opts, usize::MAX, false).len()
+}
+
+/// Cheap backlog count for the SessionStart hint.
+pub fn count_backlog(ctx: &Ctx, target_repo: Option<&str>, current: Option<&str>, days: i64) -> usize {
+    let rows = load_session_rows(ctx);
+    count_backlog_with_rows(ctx, &rows, target_repo, current, days)
 }

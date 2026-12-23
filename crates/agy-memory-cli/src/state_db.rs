@@ -6,23 +6,26 @@
 //! timeout, and [`StateDb::open_resilient`] moves a corrupt file aside instead
 //! of failing. Hook callers additionally swallow every error.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use codex_memory_core::phase1_output::Stage1Record;
+use codex_memory_core::storage::rollout_summary_file_stem;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Session status values.
 pub mod status {
     pub const PENDING: &str = "pending";
     pub const EXTRACTED: &str = "extracted";
     pub const NOOP: &str = "noop";
+    pub const FAILED: &str = "failed";
     pub const CONSOLIDATED: &str = "consolidated";
 }
 
@@ -99,6 +102,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("sessions", "status", "TEXT"),
     ("sessions", "run_id", "TEXT"),
     ("sessions", "updated_at", "TEXT"),
+    ("sessions", "fail_count", "INTEGER DEFAULT 0"),
+    ("sessions", "retry_after", "TEXT"),
+    ("sessions", "last_error", "TEXT"),
     ("memory_usage", "kind", "TEXT"),
     ("memory_usage", "repo_id", "TEXT"),
     ("memory_usage", "usage_count", "INTEGER DEFAULT 0"),
@@ -114,6 +120,13 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("consolidation_runs", "engram_watermark_id", "INTEGER"),
     ("consolidation_runs", "engram_watermark_at", "TEXT"),
     ("consolidation_runs", "staging_dir", "TEXT"),
+    ("consolidation_runs", "duration_ms", "INTEGER"),
+    ("consolidation_runs", "extracted_count", "INTEGER"),
+    ("consolidation_runs", "noop_count", "INTEGER"),
+    ("consolidation_runs", "failed_count", "INTEGER"),
+    ("consolidation_runs", "error_message", "TEXT"),
+    ("consolidation_runs", "lease_expires_at", "TEXT"),
+    ("consolidation_runs", "owner_token", "TEXT"),
     ("stage1_outputs", "rollout_slug", "TEXT"),
     ("stage1_outputs", "rollout_path", "TEXT"),
     ("stage1_outputs", "cwd", "TEXT"),
@@ -133,6 +146,9 @@ pub struct SessionRow {
     pub consolidated_at: Option<String>,
     pub status: Option<String>,
     pub run_id: Option<String>,
+    pub fail_count: i64,
+    pub retry_after: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -158,6 +174,13 @@ pub struct RunRow {
     pub engram_watermark_id: Option<i64>,
     pub engram_watermark_at: Option<String>,
     pub staging_dir: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub extracted_count: Option<i64>,
+    pub noop_count: Option<i64>,
+    pub failed_count: Option<i64>,
+    pub error_message: Option<String>,
+    pub lease_expires_at: Option<String>,
+    pub owner_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -310,11 +333,51 @@ impl StateDb {
 
     // ---------------------------------------------------------------- sessions
 
-    pub fn all_sessions(&self) -> Result<HashMap<String, SessionRow>> {
-        let mut stmt = self.conn.prepare(
+    fn opt_col_expr(&self, table: &str, col: &str, fallback_expr: &str) -> String {
+        if self.has_column(table, col).unwrap_or(false) {
+            col.to_string()
+        } else {
+            format!("{fallback_expr} AS {col}")
+        }
+    }
+
+    fn sessions_select(&self) -> String {
+        let fail_count = if self.has_column("sessions", "fail_count").unwrap_or(false) {
+            "COALESCE(fail_count, 0)".to_string()
+        } else {
+            "0".to_string()
+        };
+        let retry_after = self.opt_col_expr("sessions", "retry_after", "NULL");
+        let last_error = self.opt_col_expr("sessions", "last_error", "NULL");
+        format!(
             "SELECT conversation_id, source_path, repo_id, last_mtime, last_line_count,
-                    consolidated_at, status, run_id FROM sessions",
-        )?;
+                    consolidated_at, status, run_id, {fail_count}, {retry_after}, {last_error}
+             FROM sessions"
+        )
+    }
+
+    fn runs_select(&self) -> String {
+        let c = |col: &str| self.opt_col_expr("consolidation_runs", col, "NULL");
+        format!(
+            "SELECT run_id, started_at, finished_at, repo_id, sessions_processed, engram_synced,
+                    commit_sha, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+             FROM consolidation_runs",
+            c("status"),
+            c("engram_watermark_id"),
+            c("engram_watermark_at"),
+            c("staging_dir"),
+            c("duration_ms"),
+            c("extracted_count"),
+            c("noop_count"),
+            c("failed_count"),
+            c("error_message"),
+            c("lease_expires_at"),
+            c("owner_token"),
+        )
+    }
+
+    pub fn all_sessions(&self) -> Result<HashMap<String, SessionRow>> {
+        let mut stmt = self.conn.prepare(&self.sessions_select())?;
         let rows = stmt.query_map([], session_from_row)?;
         let mut out = HashMap::new();
         for row in rows {
@@ -325,22 +388,15 @@ impl StateDb {
     }
 
     pub fn get_session(&self, conversation_id: &str) -> Result<Option<SessionRow>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT conversation_id, source_path, repo_id, last_mtime, last_line_count,
-                        consolidated_at, status, run_id FROM sessions WHERE conversation_id = ?1",
-                [conversation_id],
-                session_from_row,
-            )
-            .optional()?)
+        let sql = format!("{} WHERE conversation_id = ?1", self.sessions_select());
+        Ok(self.conn.query_row(&sql, [conversation_id], session_from_row).optional()?)
     }
 
     pub fn upsert_session(&self, row: &SessionRow, now: DateTime<Utc>) -> Result<()> {
         self.conn.execute(
             "INSERT INTO sessions (conversation_id, source_path, repo_id, last_mtime, last_line_count,
-                                   consolidated_at, status, run_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                                   consolidated_at, status, run_id, updated_at, fail_count, retry_after, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(conversation_id) DO UPDATE SET
                 source_path = excluded.source_path,
                 repo_id = excluded.repo_id,
@@ -349,7 +405,10 @@ impl StateDb {
                 consolidated_at = excluded.consolidated_at,
                 status = excluded.status,
                 run_id = excluded.run_id,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                fail_count = excluded.fail_count,
+                retry_after = excluded.retry_after,
+                last_error = excluded.last_error",
             params![
                 row.conversation_id,
                 row.source_path,
@@ -359,7 +418,53 @@ impl StateDb {
                 row.consolidated_at,
                 row.status,
                 row.run_id,
-                now_rfc3339(now)
+                now_rfc3339(now),
+                row.fail_count,
+                row.retry_after,
+                row.last_error
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Record a failed Phase 1 extraction with fixed retry backoff.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_session_failed(
+        &self,
+        conversation_id: &str,
+        source_path: &str,
+        repo_id: Option<&str>,
+        run_id: &str,
+        error: &str,
+        backoff_secs: i64,
+        last_mtime: Option<f64>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let retry_after = now_rfc3339(now + chrono::Duration::seconds(backoff_secs.max(0)));
+        self.conn.execute(
+            "INSERT INTO sessions (conversation_id, source_path, repo_id, last_mtime, status, run_id,
+                                   updated_at, fail_count, retry_after, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+                source_path = excluded.source_path,
+                repo_id = COALESCE(excluded.repo_id, sessions.repo_id),
+                last_mtime = COALESCE(excluded.last_mtime, sessions.last_mtime),
+                status = excluded.status,
+                run_id = excluded.run_id,
+                updated_at = excluded.updated_at,
+                fail_count = COALESCE(sessions.fail_count, 0) + 1,
+                retry_after = excluded.retry_after,
+                last_error = excluded.last_error",
+            params![
+                conversation_id,
+                source_path,
+                repo_id,
+                last_mtime,
+                status::FAILED,
+                run_id,
+                now_rfc3339(now),
+                retry_after,
+                error
             ],
         )?;
         Ok(())
@@ -436,11 +541,43 @@ impl StateDb {
     // ------------------------------------------------------ consolidation_runs
 
     pub fn start_run(&self, run_id: &str, repo_id: &str, staging_dir: &Path, now: DateTime<Utc>) -> Result<()> {
+        let lease_expires_at = now_rfc3339(now + chrono::Duration::minutes(30));
+        self.start_run_with_lease(run_id, repo_id, staging_dir, run_id, &lease_expires_at, now)
+    }
+
+    pub fn start_run_with_lease(
+        &self,
+        run_id: &str,
+        repo_id: &str,
+        staging_dir: &Path,
+        owner_token: &str,
+        lease_expires_at: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO consolidation_runs (run_id, started_at, repo_id, status, staging_dir)
-             VALUES (?1, ?2, ?3, 'prepared', ?4)
-             ON CONFLICT(run_id) DO UPDATE SET status = 'prepared', staging_dir = excluded.staging_dir",
-            params![run_id, now_rfc3339(now), repo_id, staging_dir.to_string_lossy()],
+            "INSERT INTO consolidation_runs (run_id, started_at, repo_id, status, staging_dir, owner_token, lease_expires_at)
+             VALUES (?1, ?2, ?3, 'prepared', ?4, ?5, ?6)
+             ON CONFLICT(run_id) DO UPDATE SET
+                status = 'prepared',
+                staging_dir = excluded.staging_dir,
+                owner_token = excluded.owner_token,
+                lease_expires_at = excluded.lease_expires_at",
+            params![
+                run_id,
+                now_rfc3339(now),
+                repo_id,
+                staging_dir.to_string_lossy(),
+                owner_token,
+                lease_expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn extend_run_lease(&self, run_id: &str, lease_expires_at: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE consolidation_runs SET lease_expires_at = ?2 WHERE run_id = ?1",
+            params![run_id, lease_expires_at],
         )?;
         Ok(())
     }
@@ -462,10 +599,43 @@ impl StateDb {
         engram_watermark_at: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<()> {
+        self.finish_run_detailed(
+            run_id,
+            repo_id,
+            sessions_processed,
+            engram_synced,
+            commit_sha,
+            engram_watermark_id,
+            engram_watermark_at,
+            None,
+            None,
+            None,
+            None,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_run_detailed(
+        &self,
+        run_id: &str,
+        repo_id: &str,
+        sessions_processed: i64,
+        engram_synced: i64,
+        commit_sha: Option<&str>,
+        engram_watermark_id: Option<i64>,
+        engram_watermark_at: Option<&str>,
+        duration_ms: Option<i64>,
+        extracted_count: Option<i64>,
+        noop_count: Option<i64>,
+        failed_count: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO consolidation_runs (run_id, started_at, finished_at, repo_id, sessions_processed,
-                                             engram_synced, commit_sha, status, engram_watermark_id, engram_watermark_at)
-             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 'finished', ?7, ?8)
+                                             engram_synced, commit_sha, status, engram_watermark_id, engram_watermark_at,
+                                             duration_ms, extracted_count, noop_count, failed_count, error_message, lease_expires_at)
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 'finished', ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL)
              ON CONFLICT(run_id) DO UPDATE SET
                 finished_at = excluded.finished_at,
                 repo_id = excluded.repo_id,
@@ -474,7 +644,13 @@ impl StateDb {
                 commit_sha = excluded.commit_sha,
                 status = 'finished',
                 engram_watermark_id = excluded.engram_watermark_id,
-                engram_watermark_at = excluded.engram_watermark_at",
+                engram_watermark_at = excluded.engram_watermark_at,
+                duration_ms = excluded.duration_ms,
+                extracted_count = excluded.extracted_count,
+                noop_count = excluded.noop_count,
+                failed_count = excluded.failed_count,
+                error_message = NULL,
+                lease_expires_at = NULL",
             params![
                 run_id,
                 now_rfc3339(now),
@@ -483,44 +659,115 @@ impl StateDb {
                 engram_synced,
                 commit_sha,
                 engram_watermark_id,
-                engram_watermark_at
+                engram_watermark_at,
+                duration_ms,
+                extracted_count,
+                noop_count,
+                failed_count
             ],
         )?;
         Ok(())
     }
 
-    pub fn get_run(&self, run_id: &str) -> Result<Option<RunRow>> {
-        Ok(self
-            .conn
-            .query_row(&format!("{RUN_SELECT} WHERE run_id = ?1"), [run_id], run_from_row)
-            .optional()?)
+    pub fn fail_run(&self, run_id: &str, error_message: &str, duration_ms: Option<i64>, now: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE consolidation_runs
+             SET status = 'failed', finished_at = ?2, error_message = ?3, duration_ms = ?4, lease_expires_at = NULL
+             WHERE run_id = ?1",
+            params![run_id, now_rfc3339(now), error_message, duration_ms],
+        )?;
+        Ok(())
     }
 
-    /// Most recent finished run, optionally restricted to a repo.
-    pub fn last_finished_run(&self, repo_id: Option<&str>) -> Result<Option<RunRow>> {
+    pub fn get_run(&self, run_id: &str) -> Result<Option<RunRow>> {
+        let sql = format!("{} WHERE run_id = ?1", self.runs_select());
+        Ok(self.conn.query_row(&sql, [run_id], run_from_row).optional()?)
+    }
+
+    /// Recent runs (newest first) for audit logging and dashboard display.
+    pub fn recent_runs(&self, limit: usize) -> Result<Vec<RunRow>> {
         let sql = format!(
-            "{RUN_SELECT} WHERE finished_at IS NOT NULL AND trim(finished_at) != '' AND (?1 IS NULL OR repo_id = ?1)
-             ORDER BY finished_at DESC, rowid DESC LIMIT 1"
+            "{} ORDER BY COALESCE(started_at, finished_at, '') DESC, rowid DESC LIMIT ?1",
+            self.runs_select()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([limit.max(1) as i64], run_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Most recent finished run (excluding failed runs), optionally restricted to a repo.
+    pub fn last_finished_run(&self, repo_id: Option<&str>) -> Result<Option<RunRow>> {
+        let status_filter = if self.has_column("consolidation_runs", "status").unwrap_or(false) {
+            "AND COALESCE(status, 'finished') != 'failed'"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "{} WHERE finished_at IS NOT NULL AND trim(finished_at) != ''
+               {status_filter}
+               AND (?1 IS NULL OR repo_id = ?1)
+             ORDER BY finished_at DESC, rowid DESC LIMIT 1",
+            self.runs_select()
         );
         Ok(self.conn.query_row(&sql, [repo_id], run_from_row).optional()?)
+    }
+
+    /// Returns an active unfinished run lease across the workspace, if any.
+    pub fn active_workspace_lease(&self, now: DateTime<Utc>, fallback_window: chrono::Duration) -> Result<Option<RunRow>> {
+        let status_filter = if self.has_column("consolidation_runs", "status").unwrap_or(false) {
+            "AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "{} WHERE (finished_at IS NULL OR trim(finished_at) = '')
+               {status_filter}
+             ORDER BY started_at DESC, rowid DESC",
+            self.runs_select()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], run_from_row)?;
+        for row in rows {
+            let row = row?;
+            if is_run_lease_active(&row, now, fallback_window) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns `true` if `repo_id` (or global workspace when `None`) has an active unfinished lease.
+    pub fn has_active_lease_for_scope(
+        &self,
+        repo_id: Option<&str>,
+        now: DateTime<Utc>,
+        fallback_window: chrono::Duration,
+    ) -> Result<bool> {
+        let status_filter = if self.has_column("consolidation_runs", "status").unwrap_or(false) {
+            "AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "{} WHERE (finished_at IS NULL OR trim(finished_at) = '')
+               {status_filter}
+               AND (?1 IS NULL OR repo_id = ?1)",
+            self.runs_select()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([repo_id], run_from_row)?;
+        for row in rows {
+            if is_run_lease_active(&row?, now, fallback_window) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Returns `true` if any unfinished consolidation run (`finished_at IS NULL`)
     /// was started within `window` of `now`.
     pub fn has_in_flight_run(&self, now: DateTime<Utc>, window: chrono::Duration) -> Result<bool> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT started_at FROM consolidation_runs WHERE finished_at IS NULL OR trim(finished_at) = ''")?;
-        let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
-        for row in rows {
-            if let Some(started_str) = row?
-                && let Some(started) = parse_utc_timestamp(&started_str)
-                && now.signed_duration_since(started) < window
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.active_workspace_lease(now, window)?.is_some())
     }
 
     // -------------------------------------------------------------------- meta
@@ -589,6 +836,104 @@ impl StateDb {
         Ok(())
     }
 
+    /// Delete stage-1 row(s) in `scope` whose derived rollout summary stem matches `stem`.
+    pub fn delete_stage1_by_stem(&self, scope: &str, stem: &str) -> Result<usize> {
+        let rows = self.stage1_for_scope(scope)?;
+        let mut deleted = 0usize;
+        for row in rows {
+            let generated_at = row
+                .generated_at
+                .as_deref()
+                .and_then(parse_utc_timestamp)
+                .unwrap_or_else(Utc::now);
+            let source_updated_at = row
+                .source_updated_at
+                .as_deref()
+                .and_then(parse_utc_timestamp)
+                .unwrap_or(generated_at);
+            let rec = Stage1Record {
+                thread_id: row.conversation_id.clone(),
+                source_updated_at,
+                generated_at,
+                raw_memory: String::new(),
+                rollout_summary: String::new(),
+                rollout_slug: row.rollout_slug.clone(),
+                rollout_path: PathBuf::new(),
+                cwd: PathBuf::new(),
+                git_branch: row.git_branch.clone(),
+                usage_count: 0,
+                last_usage: None,
+                pinned: false,
+            };
+            if rollout_summary_file_stem(&rec) == stem {
+                self.delete_stage1(&row.conversation_id, scope)?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Physically prune stale `stage1_outputs` rows in `scope` older than `max_unused_days`
+    /// unless pinned in Engram. Never touches the Engram SQLite database.
+    pub fn prune_stale_stage1(
+        &self,
+        scope: &str,
+        max_unused_days: u32,
+        usage: &HashMap<String, UsageRow>,
+        pinned_topics: &HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let cutoff = now - chrono::Duration::days(i64::from(max_unused_days));
+        let scope_rel = if scope == "global" {
+            "global".to_string()
+        } else {
+            format!("projects/{scope}")
+        };
+        let rows = self.stage1_for_scope(scope)?;
+        let mut pruned = 0usize;
+        for row in rows {
+            let generated_at = row
+                .generated_at
+                .as_deref()
+                .and_then(parse_utc_timestamp)
+                .unwrap_or(now);
+            let source_updated_at = row
+                .source_updated_at
+                .as_deref()
+                .and_then(parse_utc_timestamp)
+                .unwrap_or(generated_at);
+            let rec = Stage1Record {
+                thread_id: row.conversation_id.clone(),
+                source_updated_at,
+                generated_at,
+                raw_memory: String::new(),
+                rollout_summary: String::new(),
+                rollout_slug: row.rollout_slug.clone(),
+                rollout_path: PathBuf::new(),
+                cwd: PathBuf::new(),
+                git_branch: row.git_branch.clone(),
+                usage_count: 0,
+                last_usage: None,
+                pinned: false,
+            };
+            let stem = rollout_summary_file_stem(&rec);
+            let tk = crate::engram::topic_key(scope, &stem);
+            if pinned_topics.contains(&tk) {
+                continue;
+            }
+            let file_key = format!("file:{scope_rel}/rollout_summaries/{stem}.md");
+            let topic_usage_key = format!("topic:{tk}");
+            let last_file = usage.get(&file_key).and_then(|u| u.last_usage.as_deref()).and_then(parse_utc_timestamp);
+            let last_topic = usage.get(&topic_usage_key).and_then(|u| u.last_usage.as_deref()).and_then(parse_utc_timestamp);
+            let effective_activity = last_file.into_iter().chain(last_topic).max().unwrap_or(generated_at);
+            if effective_activity < cutoff {
+                self.delete_stage1(&row.conversation_id, scope)?;
+                pruned += 1;
+            }
+        }
+        Ok(pruned)
+    }
+
     pub fn stage1_for_scope(&self, scope: &str) -> Result<Vec<Stage1Row>> {
         let mut stmt = self.conn.prepare(
             "SELECT conversation_id, scope, raw_memory, rollout_summary, rollout_slug, rollout_path, cwd,
@@ -614,8 +959,17 @@ impl StateDb {
     }
 }
 
-const RUN_SELECT: &str = "SELECT run_id, started_at, finished_at, repo_id, sessions_processed, engram_synced,
-        commit_sha, status, engram_watermark_id, engram_watermark_at, staging_dir FROM consolidation_runs";
+fn is_run_lease_active(row: &RunRow, now: DateTime<Utc>, fallback_window: chrono::Duration) -> bool {
+    if let Some(exp_str) = row.lease_expires_at.as_deref()
+        && let Some(exp) = parse_utc_timestamp(exp_str)
+    {
+        return exp > now;
+    }
+    row.started_at
+        .as_deref()
+        .and_then(parse_utc_timestamp)
+        .is_some_and(|started| now.signed_duration_since(started) < fallback_window)
+}
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -627,6 +981,9 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         consolidated_at: r.get(5)?,
         status: r.get(6)?,
         run_id: r.get(7)?,
+        fail_count: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+        retry_after: r.get(9)?,
+        last_error: r.get(10)?,
     })
 }
 
@@ -654,6 +1011,13 @@ fn run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         engram_watermark_id: r.get(8)?,
         engram_watermark_at: r.get(9)?,
         staging_dir: r.get(10)?,
+        duration_ms: r.get(11)?,
+        extracted_count: r.get(12)?,
+        noop_count: r.get(13)?,
+        failed_count: r.get(14)?,
+        error_message: r.get(15)?,
+        lease_expires_at: r.get(16)?,
+        owner_token: r.get(17)?,
     })
 }
 
@@ -719,6 +1083,32 @@ mod tests {
         // Re-opening is idempotent.
         drop(db);
         StateDb::open(&path).unwrap();
+    }
+
+    #[test]
+    fn open_readonly_supports_legacy_v3_schema_without_v4_columns() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("state.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (conversation_id TEXT PRIMARY KEY, source_path TEXT, repo_id TEXT,
+                    last_mtime REAL, last_line_count INTEGER, consolidated_at TEXT, status TEXT, run_id TEXT);
+                 INSERT INTO sessions VALUES ('c1', '/t.jsonl', 'demo__12345678', 10.0, 5, '2026-12-23T00:00:00Z', 'consolidated', 'r1');
+                 CREATE TABLE consolidation_runs (run_id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT,
+                    repo_id TEXT, sessions_processed INTEGER, engram_synced INTEGER, commit_sha TEXT, status TEXT);
+                 INSERT INTO consolidation_runs VALUES ('r1', '2026-12-23T00:00:00Z', '2026-12-23T00:01:00Z', 'demo__12345678', 1, 2, 'abc', 'finished');",
+            )
+            .unwrap();
+        }
+        let ro = StateDb::open_readonly(&path).unwrap().unwrap();
+        let sessions = ro.all_sessions().unwrap();
+        assert_eq!(sessions["c1"].fail_count, 0);
+        assert_eq!(sessions["c1"].retry_after, None);
+        let run = ro.last_finished_run(Some("demo__12345678")).unwrap().unwrap();
+        assert_eq!(run.commit_sha.as_deref(), Some("abc"));
+        assert_eq!(ro.recent_runs(5).unwrap().len(), 1);
+        assert!(!ro.has_active_lease_for_scope(Some("demo__12345678"), Utc::now(), chrono::Duration::minutes(30)).unwrap());
     }
 
     #[test]
@@ -847,5 +1237,88 @@ mod tests {
             )
             .unwrap();
         assert!(db.has_in_flight_run(now, window).unwrap());
+    }
+
+    #[test]
+    fn leases_fail_run_session_backoff_prune_and_recent_runs() {
+        let (_tmp, db) = db();
+        let now = DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z").unwrap().with_timezone(&Utc);
+        let fallback = chrono::Duration::minutes(30);
+
+        let exp = now_rfc3339(now + chrono::Duration::minutes(20));
+        db.start_run_with_lease("r1", "repo-a", Path::new("/s1"), "tok1", &exp, now).unwrap();
+        assert!(db.has_active_lease_for_scope(Some("repo-a"), now, fallback).unwrap());
+        assert!(!db.has_active_lease_for_scope(Some("repo-b"), now, fallback).unwrap());
+        assert!(db.active_workspace_lease(now, fallback).unwrap().is_some());
+
+        // fail_run immediately releases lease and records audit row.
+        db.fail_run("r1", "summary missing heading", Some(1234), now + chrono::Duration::seconds(5)).unwrap();
+        assert!(!db.has_active_lease_for_scope(Some("repo-a"), now, fallback).unwrap());
+        assert!(db.last_finished_run(Some("repo-a")).unwrap().is_none(), "failed run must not count as finished");
+        let recent = db.recent_runs(5).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].status.as_deref(), Some("failed"));
+        assert_eq!(recent[0].error_message.as_deref(), Some("summary missing heading"));
+        assert_eq!(recent[0].duration_ms, Some(1234));
+
+        // Session backoff increments fail_count and sets retry_after.
+        db.mark_session_failed("s1", "/t.jsonl", Some("repo-a"), "r1", "bad json", 3600, Some(100.0), now).unwrap();
+        let s = db.get_session("s1").unwrap().unwrap();
+        assert_eq!(s.fail_count, 1);
+        assert_eq!(s.status.as_deref(), Some(status::FAILED));
+        assert!(s.retry_after.is_some());
+
+        // Prune stale stage1 respects pinned topics and topic heat.
+        let old_ts = now_rfc3339(now - chrono::Duration::days(45));
+        let fresh_ts = now_rfc3339(now - chrono::Duration::days(2));
+        for (cid, slug, gen_ts) in [("old-cold", "cold", &old_ts), ("old-pin", "pin", &old_ts), ("old-hot", "hot", &old_ts), ("fresh", "fresh", &fresh_ts)] {
+            db.upsert_stage1(&Stage1Row {
+                conversation_id: cid.into(),
+                scope: "repo-a".into(),
+                raw_memory: "m".into(),
+                rollout_summary: "s".into(),
+                rollout_slug: Some(slug.into()),
+                rollout_path: None,
+                cwd: None,
+                git_branch: None,
+                source_updated_at: Some(gen_ts.clone()),
+                generated_at: Some(gen_ts.clone()),
+                run_id: Some("r1".into()),
+            }).unwrap();
+        }
+        let rows = db.stage1_for_scope("repo-a").unwrap();
+        let stem_of = |cid: &str| {
+            let r = rows.iter().find(|r| r.conversation_id == cid).unwrap();
+            let gen_dt = parse_utc_timestamp(r.generated_at.as_deref().unwrap()).unwrap();
+            let rec = Stage1Record {
+                thread_id: r.conversation_id.clone(),
+                source_updated_at: gen_dt,
+                generated_at: gen_dt,
+                raw_memory: String::new(),
+                rollout_summary: String::new(),
+                rollout_slug: r.rollout_slug.clone(),
+                rollout_path: PathBuf::new(),
+                cwd: PathBuf::new(),
+                git_branch: None,
+                usage_count: 0,
+                last_usage: None,
+                pinned: false,
+            };
+            rollout_summary_file_stem(&rec)
+        };
+        let pin_stem = stem_of("old-pin");
+        let hot_stem = stem_of("old-hot");
+        let pinned = HashSet::from([crate::engram::topic_key("repo-a", &pin_stem)]);
+        let hot_key = format!("topic:{}", crate::engram::topic_key("repo-a", &hot_stem));
+        db.record_usage(&hot_key, "topic", Some("repo-a"), now - chrono::Duration::days(1)).unwrap();
+        let usage = db.all_usage().unwrap();
+        let pruned = db.prune_stale_stage1("repo-a", 30, &usage, &pinned, now).unwrap();
+        assert_eq!(pruned, 1);
+        let remaining: Vec<String> = db.stage1_for_scope("repo-a").unwrap().into_iter().map(|r| r.conversation_id).collect();
+        assert_eq!(remaining, vec!["fresh", "old-hot", "old-pin"]);
+
+        // delete_stage1_by_stem removes the matching entry.
+        assert_eq!(db.delete_stage1_by_stem("repo-a", &pin_stem).unwrap(), 1);
+        assert_eq!(db.stage1_for_scope("repo-a").unwrap().len(), 2);
     }
 }

@@ -13,7 +13,7 @@
 //! 3. `finalize` re-redacts and caps edited handbooks, syncs curated
 //!    summaries into Engram, commits the git baseline and advances watermarks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -22,37 +22,45 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use codex_memory_core::phase1_output::{Phase1Output, Stage1Record};
 use codex_memory_core::prompts::{
-    DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS, DEFAULT_PROJECT_MAX_TOKENS,
     Phase1InputParams, Phase2ConsolidationParams, TokenBudgets, render_phase1_input, render_phase1_system,
     render_phase2_consolidation,
 };
-use codex_memory_core::redact::{estimate_tokens, redact_text};
-use codex_memory_core::selection::{DEFAULT_MAX_SELECTED, DEFAULT_MAX_UNUSED_DAYS, SelectionPolicy, select_phase2_memories};
+use codex_memory_core::redact::redact_text;
+use codex_memory_core::selection::{
+    DEFAULT_GLOBAL_MAX_UNUSED_DAYS, DEFAULT_MAX_SELECTED, DEFAULT_MAX_UNUSED_DAYS, SelectionPolicy,
+    select_phase2_memories,
+};
 use codex_memory_core::storage::{
     MemoryScope, rebuild_raw_memories_file, rollout_summary_file_stem, sync_rollout_summaries,
-    truncate_memory_summary,
 };
 use codex_memory_core::workspace::{
-    ChangeStatus, WORKSPACE_DIFF_FILENAME, commit_baseline, compute_workspace_diff, current_head_sha, ensure_git_repo,
-    generate_workspace_diff, remove_workspace_diff,
+    ChangeStatus, WORKSPACE_DIFF_FILENAME, compute_workspace_diff, current_head_sha, ensure_git_repo,
+    generate_workspace_diff, remove_workspace_diff, reset_git_repository, restore_git_baseline,
+    validate_consolidation_workspace,
 };
+use codex_memory_core::workspace_lock::MemoryWorkspaceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::Ctx;
+use crate::config::{Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
 use crate::engram::{EngramReader, EngramUpsert, EngramWatermark, engram_save, render_observations, topic_key};
-use crate::repo_id::{hash8, resolve_repo};
+use crate::repo_id::{find_git_root, hash8, read_git_branch, resolve_repo};
 use crate::sessions::{eligible_sessions, load_index};
-use crate::state_db::{SessionRow, Stage1Row, StateDb, now_rfc3339, status};
+use crate::state_db::{SessionRow, Stage1Row, StateDb, now_rfc3339, parse_utc_timestamp, status};
 use crate::transcript::{EligibilityOpts, parse_transcript, render_transcript};
 
-/// Max rendered transcript chars per Phase 1 unit (head 40% + tail 60%).
-pub const MAX_SESSION_CHARS: usize = 60_000;
+/// Max rendered transcript chars per Phase 1 unit (overrideable via `AGY_MEMORY_PHASE1_MAX_CHARS`).
+pub const MAX_SESSION_CHARS: usize = crate::config::DEFAULT_PHASE1_MAX_CHARS;
 /// Max Engram observations pulled per run (newest first).
 pub const MAX_ENGRAM_OBSERVATIONS: usize = 200;
 const ENGRAM_OBSERVATION_MAX_CHARS: usize = 1_500;
+/// Run lease duration in minutes.
+pub const LEASE_DURATION_MINUTES: i64 = 30;
+/// Retry backoff for failed Phase 1 sessions (60 min, matching Codex `JOB_RETRY_DELAY_SECONDS`).
+pub const SESSION_RETRY_BACKOFF_SECS: i64 = 3_600;
 /// Staging dirs of abandoned runs older than this are removed by `prepare`.
 const STALE_STAGING: Duration = Duration::from_secs(7 * 86_400);
+const WORKSPACE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const GLOBAL_SCOPE_ID: &str = "global";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +81,8 @@ pub struct ManifestUnit {
     #[serde(default)]
     pub engram_project: Option<String>,
     pub workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
     pub transcript_path: Option<PathBuf>,
     pub mtime: Option<f64>,
     pub line_count: Option<i64>,
@@ -109,10 +119,12 @@ pub struct Manifest {
 /// Persisted by `apply-phase1`, consumed by `finalize`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Applied {
-    /// conversation_id -> `extracted` | `noop`.
+    /// conversation_id -> `extracted` | `noop` | `failed`.
     pub statuses: BTreeMap<String, String>,
     pub missing: Vec<String>,
     pub unknown: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<String>,
     pub scopes: Vec<String>,
     pub rollouts: Vec<RolloutRef>,
     pub pruning_candidates: Vec<String>,
@@ -199,6 +211,8 @@ fn parse_ts(raw: Option<&str>, fallback: DateTime<Utc>) -> DateTime<Utc> {
 // ----------------------------------------------------------------- prepare
 
 pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
+    let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+        .context("acquire memory workspace lock")?;
     let paths = ctx.memory_paths();
     paths.ensure_root_layout().context("initialize memory root")?;
     ensure_git_repo(paths.root()).context("initialize memory git repo")?;
@@ -206,12 +220,34 @@ pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
 
     let repo = resolve_repo(&opts.cwd);
     let repo_id = repo.repo_id.clone();
+    let repo_branch = repo.git_root.as_deref().and_then(read_git_branch);
+
+    let db = StateDb::open_resilient(&ctx.state_db_path())?;
+    if let Some(active) = db.active_workspace_lease(ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))? {
+        bail!(
+            "another consolidation run is already active: run_id={} repo_id={} started_at={} lease_expires_at={}",
+            active.run_id,
+            active.repo_id.as_deref().unwrap_or("?"),
+            active.started_at.as_deref().unwrap_or("?"),
+            active.lease_expires_at.as_deref().unwrap_or("?")
+        );
+    }
+
+    // Prune stale stage1_outputs in state.db before staging (never touches Engram DB).
+    let usage = db.all_usage().unwrap_or_default();
+    let pinned_topics = EngramReader::open(&ctx.engram_db_path())
+        .ok()
+        .flatten()
+        .and_then(|r| r.pinned_consolidated_topics().ok())
+        .unwrap_or_default();
+    let _ = db.prune_stale_stage1(GLOBAL_SCOPE_ID, DEFAULT_GLOBAL_MAX_UNUSED_DAYS, &usage, &pinned_topics, ctx.now);
+    let _ = db.prune_stale_stage1(&repo_id, DEFAULT_MAX_UNUSED_DAYS, &usage, &pinned_topics, ctx.now);
+
     let run_id = new_run_id(ctx.now, &repo_id);
     let staging = staging_dir(ctx, &run_id)?;
     let sessions_dir = staging.join("sessions");
     fs::create_dir_all(&sessions_dir).with_context(|| format!("create {}", sessions_dir.display()))?;
 
-    let db = StateDb::open_resilient(&ctx.state_db_path())?;
     let rows = db.all_sessions()?;
     let index = load_index(ctx);
     let mut elig = EligibilityOpts::new(opts.days, ctx.now);
@@ -229,6 +265,11 @@ pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
                 continue;
             }
         };
+        let unit_branch = cand
+            .workspace
+            .as_deref()
+            .and_then(find_git_root)
+            .and_then(|root| read_git_branch(&root));
         let mut unit = ManifestUnit {
             conversation_id: cand.file.conversation_id.clone(),
             kind: UnitKind::Session,
@@ -236,6 +277,7 @@ pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
             repo_id: cand.repo_id.clone(),
             engram_project: cand.workspace.as_deref().map(|ws| resolve_repo(ws).engram_project),
             workspace: cand.workspace.clone(),
+            git_branch: unit_branch.clone(),
             transcript_path: Some(cand.file.transcript_path.clone()),
             mtime: Some(cand.file.mtime),
             line_count: Some(parsed.line_count as i64),
@@ -248,13 +290,13 @@ pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
         if parsed.user_turns == 0 || parsed.entries.is_empty() {
             unit.auto_noop = true;
         } else {
-            let contents = render_transcript(&parsed, MAX_SESSION_CHARS);
+            let contents = render_transcript(&parsed, ctx.phase1_max_chars);
             let cwd = cand.workspace.clone().unwrap_or_else(|| PathBuf::from("unknown"));
             let input = render_phase1_input(&Phase1InputParams {
                 rollout_path: &cand.file.transcript_path,
                 rollout_cwd: &cwd,
                 repo_id: cand.repo_id.as_deref().unwrap_or(GLOBAL_SCOPE_ID),
-                rollout_git_branch: None,
+                rollout_git_branch: unit_branch.as_deref(),
                 rollout_contents: &contents,
                 engram_observations: None,
                 max_input_chars: None,
@@ -299,7 +341,7 @@ pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
                     rollout_path: &ctx.engram_db_path(),
                     rollout_cwd: &opts.cwd,
                     repo_id: &repo_id,
-                    rollout_git_branch: None,
+                    rollout_git_branch: repo_branch.as_deref(),
                     rollout_contents: "(No conversation transcript for this unit: it batches the Engram observations \
                                        saved in real time since the last consolidation. Extract the durable memories \
                                        they contain.)",
@@ -315,6 +357,7 @@ pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
                     repo_id: Some(repo_id.clone()),
                     engram_project: Some(repo.engram_project.clone()),
                     workspace: Some(opts.cwd.clone()),
+                    git_branch: repo_branch.clone(),
                     transcript_path: None,
                     mtime: None,
                     line_count: None,
@@ -361,7 +404,8 @@ pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
     };
     fs::write(&phase1_prompt_path, render_phase1_plan(&manifest))?;
     write_json(&staging.join("manifest.json"), &manifest)?;
-    db.start_run(&run_id, &repo_id, &staging, ctx.now)?;
+    let lease_expires_at = now_rfc3339(ctx.now + chrono::Duration::minutes(LEASE_DURATION_MINUTES));
+    db.start_run_with_lease(&run_id, &repo_id, &staging, &run_id, &lease_expires_at, ctx.now)?;
 
     let work_units: Vec<&ManifestUnit> = manifest.units.iter().filter(|u| !u.auto_noop).collect();
     Ok(json!({
@@ -449,6 +493,8 @@ fn render_phase1_plan(m: &Manifest) -> String {
 struct ResultItem {
     conversation_id: String,
     noop: bool,
+    failed: bool,
+    error: Option<String>,
     output: Phase1Output,
 }
 
@@ -483,10 +529,17 @@ fn parse_results(text: &str) -> Result<Vec<ResultItem>> {
             .iter()
             .find_map(|k| obj.get(*k).and_then(Value::as_str).map(str::to_string))
             .ok_or_else(|| anyhow!("phase1 result #{i} has no conversation_id"))?;
-        let declared_noop = obj
+        let status_str = obj
             .get("status")
             .and_then(Value::as_str)
-            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "noop" | "no-op" | "no_op" | "skip" | "skipped"));
+            .map(|s| s.trim().to_ascii_lowercase());
+        let declared_failed = status_str
+            .as_deref()
+            .is_some_and(|s| matches!(s, "failed" | "fail" | "error"));
+        let declared_noop = status_str
+            .as_deref()
+            .is_some_and(|s| matches!(s, "noop" | "no-op" | "no_op" | "skip" | "skipped"));
+        let error = obj.get("error").and_then(Value::as_str).map(str::to_string);
         // Some agents nest the payload under `output`/`result`.
         if let Some(inner) = ["output", "result", "phase1"].iter().find_map(|k| obj.get(*k).cloned()) {
             match inner {
@@ -507,8 +560,8 @@ fn parse_results(text: &str) -> Result<Vec<ResultItem>> {
         });
         let output = Phase1Output::parse_lenient(&payload.to_string())
             .map_err(|e| anyhow!("phase1 result #{i} ({id}): {e}"))?;
-        let noop = declared_noop || output.is_empty();
-        items.push(ResultItem { conversation_id: id, noop, output });
+        let noop = !declared_failed && (declared_noop || output.is_empty());
+        items.push(ResultItem { conversation_id: id, noop, failed: declared_failed, error, output });
     }
     Ok(items)
 }
@@ -521,7 +574,13 @@ fn strip_fence(s: &str) -> &str {
     rest.trim_end().strip_suffix("```").unwrap_or(rest).trim()
 }
 
-fn stage1_records(ctx: &Ctx, db: &StateDb, scope_id: &str, usage: &HashMap<String, crate::state_db::UsageRow>) -> Result<Vec<Stage1Record>> {
+fn stage1_records(
+    ctx: &Ctx,
+    db: &StateDb,
+    scope_id: &str,
+    usage: &HashMap<String, crate::state_db::UsageRow>,
+    pinned_topics: &HashSet<String>,
+) -> Result<Vec<Stage1Record>> {
     let paths = ctx.memory_paths();
     let scope_rel = rel(paths.root(), &paths.scope_dir(&scope_of(scope_id)));
     let mut out = Vec::new();
@@ -539,23 +598,42 @@ fn stage1_records(ctx: &Ctx, db: &StateDb, scope_id: &str, usage: &HashMap<Strin
             git_branch: row.git_branch.clone(),
             usage_count: 0,
             last_usage: None,
+            pinned: false,
         };
-        let key = format!("file:{scope_rel}/rollout_summaries/{}.md", rollout_summary_file_stem(&record));
-        if let Some(u) = usage.get(&key) {
-            record.usage_count = u.usage_count.max(0) as u64;
-            record.last_usage = u.last_usage.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc));
-        }
+        let stem = rollout_summary_file_stem(&record);
+        let file_key = format!("file:{scope_rel}/rollout_summaries/{stem}.md");
+        let tk = topic_key(scope_id, &stem);
+        let topic_usage_key = format!("topic:{tk}");
+        record.pinned = pinned_topics.contains(&tk);
+        let file_u = usage.get(&file_key);
+        let topic_u = usage.get(&topic_usage_key);
+        let count_file = file_u.map(|u| u.usage_count.max(0) as u64).unwrap_or(0);
+        let count_topic = topic_u.map(|u| u.usage_count.max(0) as u64).unwrap_or(0);
+        record.usage_count = count_file.saturating_add(count_topic);
+        let last_file = file_u
+            .and_then(|u| u.last_usage.as_deref())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        let last_topic = topic_u
+            .and_then(|u| u.last_usage.as_deref())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        record.last_usage = last_file.into_iter().chain(last_topic).max();
         out.push(record);
     }
     Ok(out)
 }
 
 pub fn apply_phase1(ctx: &Ctx, run_id: &str, input: &Path) -> Result<Value> {
+    let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+        .context("acquire memory workspace lock")?;
     let manifest = load_manifest(ctx, run_id)?;
     let staging = staging_dir(ctx, run_id)?;
     let text = fs::read_to_string(input).with_context(|| format!("read {}", input.display()))?;
     let items = parse_results(&text)?;
     let db = StateDb::open_resilient(&ctx.state_db_path())?;
+    let lease_expires_at = now_rfc3339(ctx.now + chrono::Duration::minutes(LEASE_DURATION_MINUTES));
+    let _ = db.extend_run_lease(run_id, &lease_expires_at);
     let paths = ctx.memory_paths();
     paths.ensure_root_layout()?;
     ensure_git_repo(paths.root())?;
@@ -575,6 +653,24 @@ pub fn apply_phase1(ctx: &Ctx, run_id: &str, input: &Path) -> Result<Value> {
             continue;
         };
         seen.insert(item.conversation_id.clone());
+        if item.failed {
+            applied.statuses.insert(item.conversation_id.clone(), status::FAILED.into());
+            applied.failed.push(item.conversation_id.clone());
+            if unit.kind == UnitKind::Session {
+                let source = unit.transcript_path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                db.mark_session_failed(
+                    &unit.conversation_id,
+                    &source,
+                    unit.repo_id.as_deref(),
+                    run_id,
+                    item.error.as_deref().unwrap_or("phase1 extraction failed"),
+                    SESSION_RETRY_BACKOFF_SECS,
+                    unit.mtime,
+                    ctx.now,
+                )?;
+            }
+            continue;
+        }
         if item.noop {
             applied.statuses.insert(item.conversation_id.clone(), status::NOOP.into());
             continue;
@@ -592,7 +688,7 @@ pub fn apply_phase1(ctx: &Ctx, run_id: &str, input: &Path) -> Result<Value> {
                 .map(|p| p.to_string_lossy().to_string())
                 .or_else(|| Some(ctx.engram_db_path().to_string_lossy().to_string())),
             cwd: unit.workspace.as_ref().map(|p| p.to_string_lossy().to_string()),
-            git_branch: None,
+            git_branch: unit.git_branch.clone(),
             source_updated_at: unit.last_ts.as_deref().and_then(|s| {
                 DateTime::parse_from_rfc3339(s).ok().map(|d| now_rfc3339(d.with_timezone(&Utc)))
             }).or_else(|| Some(now_s.clone())),
@@ -625,18 +721,38 @@ pub fn apply_phase1(ctx: &Ctx, run_id: &str, input: &Path) -> Result<Value> {
     for unit in manifest.units.iter().filter(|u| !u.auto_noop) {
         if !seen.contains(&unit.conversation_id) {
             applied.missing.push(unit.conversation_id.clone());
+            if unit.kind == UnitKind::Session {
+                let source = unit.transcript_path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                db.mark_session_failed(
+                    &unit.conversation_id,
+                    &source,
+                    unit.repo_id.as_deref(),
+                    run_id,
+                    "missing from phase1_results.json",
+                    SESSION_RETRY_BACKOFF_SECS,
+                    unit.mtime,
+                    ctx.now,
+                )?;
+            }
         }
     }
     for (id, st) in &applied.statuses {
+        if st == status::FAILED {
+            continue;
+        }
         if let Some(unit) = units.get(id.as_str()).filter(|u| u.kind == UnitKind::Session) {
             let source = unit.transcript_path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             db.set_session_status(id, &source, unit.repo_id.as_deref(), st, run_id, ctx.now)?;
         }
     }
 
-    // Rebuild raw_memories.md + rollout_summaries/ per scope (Codex selection policy).
+    // Rebuild raw_memories.md + rollout_summaries/ per scope (layered retention + pinned exemption).
     let usage = db.all_usage()?;
-    let policy = SelectionPolicy { max_selected: DEFAULT_MAX_SELECTED, max_unused_days: DEFAULT_MAX_UNUSED_DAYS };
+    let pinned_topics = EngramReader::open(&ctx.engram_db_path())
+        .ok()
+        .flatten()
+        .and_then(|r| r.pinned_consolidated_topics().ok())
+        .unwrap_or_default();
     let this_run: BTreeSet<&str> = applied
         .statuses
         .iter()
@@ -646,11 +762,17 @@ pub fn apply_phase1(ctx: &Ctx, run_id: &str, input: &Path) -> Result<Value> {
     for scope_id in &scopes {
         let scope = scope_of(scope_id);
         let scope_dir = paths.scope_dir(&scope);
-        let records = stage1_records(ctx, &db, scope_id, &usage)?;
+        let records = stage1_records(ctx, &db, scope_id, &usage, &pinned_topics)?;
         if records.is_empty() && !paths.raw_memories_file(&scope).exists() {
             continue;
         }
         paths.ensure_scope_layout(&scope)?;
+        let max_unused_days = if scope_id == GLOBAL_SCOPE_ID {
+            DEFAULT_GLOBAL_MAX_UNUSED_DAYS
+        } else {
+            DEFAULT_MAX_UNUSED_DAYS
+        };
+        let policy = SelectionPolicy { max_selected: DEFAULT_MAX_SELECTED, max_unused_days };
         let selection = select_phase2_memories(&records, ctx.now, policy);
         sync_rollout_summaries(&scope_dir, &selection.selected, policy.max_selected)?;
         rebuild_raw_memories_file(&scope_dir, &selection.selected, policy.max_selected)?;
@@ -685,22 +807,28 @@ pub fn apply_phase1(ctx: &Ctx, run_id: &str, input: &Path) -> Result<Value> {
     write_json(&staging.join("applied.json"), &applied)?;
 
     if !applied.has_changes {
-        remove_workspace_diff(paths.root())?;
-        let fin = finalize_state(ctx, &db, &manifest, &applied, current_head_sha(paths.root())?.as_deref(), 0)?;
-        let _ = fs::remove_dir_all(&staging);
-        return Ok(json!({
-            "run_id": run_id,
-            "has_changes": false,
-            "finalized": true,
-            "diff_path": Value::Null,
-            "phase2_prompt_path": Value::Null,
-            "pruning_candidates": applied.pruning_candidates,
-            "extracted": count_status(&applied, status::EXTRACTED),
-            "noop": count_status(&applied, status::NOOP),
-            "missing": applied.missing,
-            "unknown": applied.unknown,
-            "sessions_consolidated": fin,
-        }));
+        let workspace_valid =
+            validate_consolidation_workspace(paths.root(), &manifest.repo_id, TokenBudgets::default(), &applied.scopes)
+                .is_ok();
+        if workspace_valid {
+            remove_workspace_diff(paths.root())?;
+            let fin = finalize_state(ctx, &db, &manifest, &applied, current_head_sha(paths.root())?.as_deref(), 0)?;
+            let _ = fs::remove_dir_all(&staging);
+            return Ok(json!({
+                "run_id": run_id,
+                "has_changes": false,
+                "finalized": true,
+                "diff_path": Value::Null,
+                "phase2_prompt_path": Value::Null,
+                "pruning_candidates": applied.pruning_candidates,
+                "extracted": count_status(&applied, status::EXTRACTED),
+                "noop": count_status(&applied, status::NOOP),
+                "failed": count_status(&applied, status::FAILED) + applied.missing.len(),
+                "missing": applied.missing,
+                "unknown": applied.unknown,
+                "sessions_consolidated": fin,
+            }));
+        }
     }
 
     let phase2_prompt = render_phase2_consolidation(&Phase2ConsolidationParams {
@@ -724,6 +852,7 @@ pub fn apply_phase1(ctx: &Ctx, run_id: &str, input: &Path) -> Result<Value> {
         "changed_files": changed,
         "extracted": count_status(&applied, status::EXTRACTED),
         "noop": count_status(&applied, status::NOOP),
+        "failed": count_status(&applied, status::FAILED) + applied.missing.len(),
         "missing": applied.missing,
         "unknown": applied.unknown,
     }))
@@ -747,6 +876,9 @@ fn finalize_state(
     let mut count = 0;
     for unit in manifest.units.iter().filter(|u| u.kind == UnitKind::Session) {
         let Some(st) = applied.statuses.get(&unit.conversation_id) else { continue };
+        if st == status::FAILED {
+            continue;
+        }
         let final_status = if st == status::NOOP { status::NOOP } else { status::CONSOLIDATED };
         db.upsert_session(
             &SessionRow {
@@ -758,12 +890,20 @@ fn finalize_state(
                 consolidated_at: Some(now.clone()),
                 status: Some(final_status.to_string()),
                 run_id: Some(manifest.run_id.clone()),
+                fail_count: 0,
+                retry_after: None,
+                last_error: None,
             },
             ctx.now,
         )?;
         count += 1;
     }
-    db.finish_run(
+    let duration_ms = parse_utc_timestamp(&manifest.created_at)
+        .map(|start| ctx.now.signed_duration_since(start).num_milliseconds().max(0));
+    let extracted_count = count_status(applied, status::EXTRACTED) as i64;
+    let noop_count = count_status(applied, status::NOOP) as i64;
+    let failed_count = (count_status(applied, status::FAILED) + applied.missing.len()) as i64;
+    db.finish_run_detailed(
         &manifest.run_id,
         &manifest.repo_id,
         count as i64,
@@ -771,6 +911,10 @@ fn finalize_state(
         commit_sha,
         manifest.engram_watermark.max_id,
         manifest.engram_watermark.max_updated_at.as_deref(),
+        duration_ms,
+        Some(extracted_count),
+        Some(noop_count),
+        Some(failed_count),
         ctx.now,
     )?;
     Ok(count)
@@ -778,21 +922,8 @@ fn finalize_state(
 
 // ---------------------------------------------------------------- finalize
 
-fn summary_budget(rel_path: &str) -> Option<(usize, usize)> {
-    let p = Path::new(rel_path);
-    if p.file_name()? != "memory_summary.md" {
-        return None;
-    }
-    let mut comps = p.components().map(|c| c.as_os_str().to_string_lossy().to_string());
-    match (comps.next().as_deref(), comps.clone().count()) {
-        (Some("global"), 1) => Some((DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_GLOBAL_MAX_CHARS)),
-        (Some("projects"), 2) => Some((DEFAULT_PROJECT_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS)),
-        _ => None,
-    }
-}
-
-/// Secondary redaction + token caps on changed handbook files.
-fn sanitize_changed_files(ctx: &Ctx, repo_id: &str) -> Result<(Vec<String>, Vec<String>)> {
+/// Secondary redaction on changed handbook files (NO silent truncation).
+fn redact_changed_files(ctx: &Ctx, repo_id: &str) -> Result<Vec<String>> {
     let paths = ctx.memory_paths();
     let root = paths.root();
     let diff = compute_workspace_diff(root)?;
@@ -810,32 +941,74 @@ fn sanitize_changed_files(ctx: &Ctx, repo_id: &str) -> Result<(Vec<String>, Vec<
         }
     }
     let mut redacted = Vec::new();
-    let mut truncated = Vec::new();
     for rel_path in targets {
         let path = root.join(&rel_path);
         let Ok(original) = fs::read_to_string(&path) else { continue };
-        let mut text = redact_text(&original);
-        if text != original {
-            redacted.push(rel_path.clone());
-        }
-        if let Some((max_tokens, max_chars)) = summary_budget(&rel_path) {
-            if text.lines().next().map(str::trim) != Some("v1") {
-                text = format!("v1\n{}", text.trim_start());
-            }
-            let capped = truncate_memory_summary(&text, max_tokens, max_chars);
-            if capped.chars().count() < text.chars().count() || estimate_tokens(&capped) < estimate_tokens(&text) {
-                truncated.push(rel_path.clone());
-            }
-            text = capped;
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-        }
+        let text = redact_text(&original);
         if text != original {
             fs::write(&path, &text).with_context(|| format!("write {}", path.display()))?;
+            redacted.push(rel_path);
         }
     }
-    Ok((redacted, truncated))
+    Ok(redacted)
+}
+
+/// Strictly validate Phase 2 outputs without committing or restoring (for agent self-check loop).
+pub fn validate(ctx: &Ctx, run_id: &str) -> Result<Value> {
+    let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+        .context("acquire memory workspace lock")?;
+    validate_run_id(run_id)?;
+    let manifest = load_manifest(ctx, run_id)?;
+    let staging = staging_dir(ctx, run_id)?;
+    let applied: Applied = fs::read_to_string(staging.join("applied.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let paths = ctx.memory_paths();
+    ensure_git_repo(paths.root())?;
+
+    let redacted = redact_changed_files(ctx, &manifest.repo_id)?;
+    match validate_consolidation_workspace(paths.root(), &manifest.repo_id, TokenBudgets::default(), &applied.scopes) {
+        Ok(()) => Ok(json!({
+            "run_id": run_id,
+            "valid": true,
+            "errors": [],
+            "redacted_files": redacted,
+        })),
+        Err(err) => Ok(json!({
+            "run_id": run_id,
+            "valid": false,
+            "errors": [err.to_string()],
+            "redacted_files": redacted,
+        })),
+    }
+}
+
+/// Abort an in-flight run, restore the last valid baseline, and release the DB lease.
+pub fn fail(ctx: &Ctx, run_id: &str, reason: &str) -> Result<Value> {
+    let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+        .context("acquire memory workspace lock")?;
+    validate_run_id(run_id)?;
+    let db = StateDb::open_resilient(&ctx.state_db_path())?;
+    let staging = staging_dir(ctx, run_id)?;
+    let duration_ms = db
+        .get_run(run_id)?
+        .and_then(|r| r.started_at)
+        .and_then(|s| parse_utc_timestamp(&s))
+        .map(|start| ctx.now.signed_duration_since(start).num_milliseconds().max(0));
+    let paths = ctx.memory_paths();
+    let _ = remove_workspace_diff(paths.root());
+    let _ = restore_git_baseline(paths.root());
+    db.fail_run(run_id, reason, duration_ms, ctx.now)?;
+    if staging.is_dir() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    Ok(json!({
+        "run_id": run_id,
+        "status": "failed",
+        "reason": reason,
+        "baseline_preserved": true,
+    }))
 }
 
 fn sync_engram(ctx: &Ctx, manifest: &Manifest, applied: &Applied) -> (i64, Vec<String>) {
@@ -903,19 +1076,22 @@ fn sync_engram(ctx: &Ctx, manifest: &Manifest, applied: &Applied) -> (i64, Vec<S
 }
 
 pub fn finalize(ctx: &Ctx, run_id: &str, no_engram_sync: bool) -> Result<Value> {
+    let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+        .context("acquire memory workspace lock")?;
     validate_run_id(run_id)?;
     let db = StateDb::open_resilient(&ctx.state_db_path())?;
     let staging = staging_dir(ctx, run_id)?;
     if !staging.join("manifest.json").is_file()
-        && let Some(run) = db.get_run(run_id)?.filter(|r| r.finished_at.is_some()) {
-            return Ok(json!({
-                "run_id": run_id,
-                "already_finalized": true,
-                "commit_sha": run.commit_sha,
-                "engram_synced": run.engram_synced.unwrap_or(0),
-                "sessions_consolidated": run.sessions_processed.unwrap_or(0),
-            }));
-        }
+        && let Some(run) = db.get_run(run_id)?.filter(|r| r.finished_at.is_some() && r.status.as_deref() == Some("finished"))
+    {
+        return Ok(json!({
+            "run_id": run_id,
+            "already_finalized": true,
+            "commit_sha": run.commit_sha,
+            "engram_synced": run.engram_synced.unwrap_or(0),
+            "sessions_consolidated": run.sessions_processed.unwrap_or(0),
+        }));
+    }
     let manifest = load_manifest(ctx, run_id)?;
     let applied: Applied = serde_json::from_str(
         &fs::read_to_string(staging.join("applied.json"))
@@ -924,35 +1100,46 @@ pub fn finalize(ctx: &Ctx, run_id: &str, no_engram_sync: bool) -> Result<Value> 
     let paths = ctx.memory_paths();
     ensure_git_repo(paths.root())?;
 
-    let (redacted, truncated) = sanitize_changed_files(ctx, &manifest.repo_id)?;
+    let redacted = redact_changed_files(ctx, &manifest.repo_id)?;
+    // Strict Codex-style gate: refuse to commit invalid or over-budget artifacts (NEVER silently truncate).
+    if let Err(err) =
+        validate_consolidation_workspace(paths.root(), &manifest.repo_id, TokenBudgets::default(), &applied.scopes)
+    {
+        let err_msg = format!("consolidation artifact validation failed (baseline preserved): {err}");
+        let duration_ms = parse_utc_timestamp(&manifest.created_at)
+            .map(|start| ctx.now.signed_duration_since(start).num_milliseconds().max(0));
+        let _ = remove_workspace_diff(paths.root());
+        let _ = restore_git_baseline(paths.root());
+        let _ = db.fail_run(run_id, &err_msg, duration_ms, ctx.now);
+        let _ = fs::remove_dir_all(&staging);
+        bail!("{err_msg}");
+    }
+
     let (engram_synced, engram_errors) =
         if no_engram_sync { (0, Vec::new()) } else { sync_engram(ctx, &manifest, &applied) };
 
-    remove_workspace_diff(paths.root())?;
     let extracted = count_status(&applied, status::EXTRACTED);
     let message = format!(
         "memory: consolidate run {run_id} ({} sessions, {extracted} extracted, repo {})",
         applied.statuses.len(),
         manifest.repo_id
     );
-    let committed = commit_baseline(paths.root(), &message)?;
-    let commit_sha = match committed.clone() {
-        Some(sha) => Some(sha),
-        None => current_head_sha(paths.root())?,
-    };
+    // Reset git repository to a single fresh commit so deleted memories never linger in git objects.
+    let commit_sha = reset_git_repository(paths.root(), &message)?;
     let sessions = finalize_state(ctx, &db, &manifest, &applied, commit_sha.as_deref(), engram_synced)?;
     fs::remove_dir_all(&staging).with_context(|| format!("remove {}", staging.display()))?;
     Ok(json!({
         "run_id": run_id,
         "commit_sha": commit_sha,
-        "new_commit": committed.is_some(),
+        "new_commit": true,
+        "baseline_reset": true,
         "engram_synced": engram_synced,
         "engram_sync_skipped": no_engram_sync,
         "engram_errors": engram_errors,
         "sessions_consolidated": sessions,
         "redacted_files": redacted,
-        "truncated_files": truncated,
         "missing": applied.missing,
+        "failed": applied.failed,
     }))
 }
 
@@ -993,14 +1180,6 @@ mod tests {
         .unwrap();
         assert!(!items[0].output.raw_memory.contains("AKIAABCDEFGHIJKLMNOP"));
         assert!(!items[0].output.raw_memory.contains("<private>"));
-    }
-
-    #[test]
-    fn summary_budgets_by_path() {
-        assert_eq!(summary_budget("global/memory_summary.md"), Some((DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_GLOBAL_MAX_CHARS)));
-        assert_eq!(summary_budget("projects/p__1/memory_summary.md"), Some((DEFAULT_PROJECT_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS)));
-        assert_eq!(summary_budget("global/MEMORY.md"), None);
-        assert_eq!(summary_budget("global/rollout_summaries/memory_summary.md"), None);
     }
 
     #[test]

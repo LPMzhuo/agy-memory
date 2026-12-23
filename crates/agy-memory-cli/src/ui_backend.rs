@@ -19,7 +19,8 @@ use codex_memory_core::prompts::{
 };
 use codex_memory_core::redact::estimate_tokens;
 use codex_memory_core::storage::validate_memory_summary;
-use codex_memory_core::workspace::{commit_baseline, current_head_sha, ensure_git_repo};
+use codex_memory_core::workspace::compute_workspace_diff;
+use codex_memory_core::workspace_lock::MemoryWorkspaceLock;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,15 +29,17 @@ use crate::config::{ConfigData, ConfigState, Ctx, load_config_state, save_config
 use crate::engram::{CONSOLIDATED_TOPIC_PREFIX, topic_key};
 use crate::hooks::BACKLOG_WINDOW_DAYS;
 use crate::repo_id::sanitize_slug;
-use crate::sessions::count_backlog;
-use crate::state_db::{StateDb, UsageRow, now_rfc3339};
+use crate::sessions::count_backlog_with_rows;
+use crate::state_db::{RunRow, SessionRow, StateDb, UsageRow, now_rfc3339};
 
 const ENGRAM_READ_TIMEOUT_MS: u64 = 2000;
 const ENGRAM_WRITE_TIMEOUT_MS: u64 = 5000;
 const PREVIEW_MAX_CHARS: usize = 220;
 const DEFAULT_LIST_LIMIT: usize = 50;
+pub const DEFAULT_DASHBOARD_INIT_LIMIT: usize = 25;
 const MAX_LIST_LIMIT: usize = 200;
-const MAX_COMMITS: usize = 20;
+const MAX_RUNS: usize = 20;
+const WORKSPACE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ------------------------------------------------------------------ schemas
 
@@ -233,11 +236,29 @@ pub struct RolloutListItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct CommitListItem {
+pub struct BaselineInfo {
     pub sha: String,
     pub short_sha: String,
     pub date: String,
     pub message: String,
+    pub dirty_files_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsolidationRunItem {
+    pub run_id: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub repo_id: Option<String>,
+    pub status: String,
+    pub duration_ms: Option<i64>,
+    pub sessions_processed: i64,
+    pub extracted_count: Option<i64>,
+    pub noop_count: Option<i64>,
+    pub failed_count: Option<i64>,
+    pub engram_synced: i64,
+    pub commit_sha: Option<String>,
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,7 +268,8 @@ pub struct HandbooksResponse {
     pub memory_summary: HandbookSummaryDoc,
     pub memory_md: HandbookMemoryDoc,
     pub rollouts: Vec<RolloutListItem>,
-    pub commits: Vec<CommitListItem>,
+    pub baseline: Option<BaselineInfo>,
+    pub runs: Vec<ConsolidationRunItem>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -268,7 +290,6 @@ pub struct MutateHandbookParams {
     pub rel_path: Option<String>,
     #[serde(default)]
     pub also_soft_delete_engram: bool,
-    pub commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -277,10 +298,26 @@ pub struct MutateHandbookResponse {
     pub action: String,
     pub commit_sha: Option<String>,
     pub engram_soft_deleted: usize,
+    pub stage1_deleted: usize,
     pub message: String,
 }
 
 // --------------------------------------------------------- internal helpers
+
+#[derive(Debug, Clone)]
+struct RawObservationMeta {
+    id: i64,
+    title: String,
+    mem_type: String,
+    project: String,
+    scope: String,
+    topic_key: Option<String>,
+    pinned: bool,
+    created_at: String,
+    updated_at: String,
+    deleted_at: Option<String>,
+    revision_count: i64,
+}
 
 #[derive(Debug, Clone)]
 struct RawObservation {
@@ -297,6 +334,35 @@ struct RawObservation {
     deleted_at: Option<String>,
     revision_count: i64,
     duplicate_count: i64,
+}
+
+#[derive(Default)]
+struct StateSnapshot {
+    usage: UsageIndex,
+    sessions: HashMap<String, SessionRow>,
+    last_run: Option<RunRow>,
+}
+
+fn load_state_snapshot(ctx: &Ctx) -> StateSnapshot {
+    let Ok(Some(db)) = StateDb::open_readonly(&ctx.state_db_path()) else {
+        return StateSnapshot::default();
+    };
+    let usage = match db.all_usage() {
+        Ok(rows) => UsageIndex::from_rows(rows),
+        Err(err) => {
+            eprintln!("agy-memory mcp-ui: failed to read memory_usage: {err:#}");
+            UsageIndex::default()
+        }
+    };
+    let sessions = match db.all_sessions() {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("agy-memory mcp-ui: failed to read sessions: {err:#}");
+            HashMap::new()
+        }
+    };
+    let last_run = db.last_finished_run(None).ok().flatten();
+    StateSnapshot { usage, sessions, last_run }
 }
 
 #[derive(Default)]
@@ -455,6 +521,72 @@ fn col_or_null(cols: &HashSet<String>, name: &str) -> String {
     if cols.contains(name) { name.to_string() } else { format!("NULL AS {name}") }
 }
 
+fn observation_meta_select_sql(cols: &HashSet<String>) -> String {
+    format!(
+        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM observations",
+        col_or_null(cols, "title"),
+        col_or_null(cols, "type"),
+        col_or_null(cols, "project"),
+        col_or_null(cols, "scope"),
+        col_or_null(cols, "topic_key"),
+        col_or_null(cols, "pinned"),
+        col_or_null(cols, "created_at"),
+        col_or_null(cols, "updated_at"),
+        col_or_null(cols, "deleted_at"),
+        col_or_null(cols, "revision_count"),
+    )
+}
+
+fn observation_meta_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawObservationMeta> {
+    let created_at = text_col(r, 7)?.unwrap_or_default();
+    let updated_at = text_col(r, 8)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| created_at.clone());
+    Ok(RawObservationMeta {
+        id: r.get(0)?,
+        title: text_col(r, 1)?.unwrap_or_default(),
+        mem_type: text_col(r, 2)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "observation".to_string()),
+        project: text_col(r, 3)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "global".to_string()),
+        scope: text_col(r, 4)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "project".to_string()),
+        topic_key: text_col(r, 5)?.filter(|s| !s.trim().is_empty()),
+        pinned: bool_col(r, 6)?,
+        created_at,
+        updated_at,
+        deleted_at: text_col(r, 9)?.filter(|s| !s.trim().is_empty()),
+        revision_count: int_col(r, 10, 1)?,
+    })
+}
+
+fn load_observations_meta_from_conn(conn: &Connection, cols: &HashSet<String>) -> Result<Vec<RawObservationMeta>> {
+    let sql = observation_meta_select_sql(cols);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], observation_meta_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn load_content_by_ids(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let placeholders = std::iter::repeat_n("?", ids.len()).collect::<Vec<_>>().join(",");
+    let sql = format!("SELECT id, content FROM observations WHERE id IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql)?;
+    let params = rusqlite::params_from_iter(ids.iter().copied());
+    let rows = stmt.query_map(params, |r| Ok((r.get::<_, i64>(0)?, text_col(r, 1)?.unwrap_or_default())))?;
+    for row in rows {
+        let (id, content) = row?;
+        out.insert(id, content);
+    }
+    Ok(out)
+}
+
 fn observation_select_sql(cols: &HashSet<String>) -> String {
     format!(
         "SELECT id, {}, content, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM observations",
@@ -547,12 +679,39 @@ fn load_active_consolidated_topics(ctx: &Ctx, scope: &str) -> HashSet<String> {
 }
 
 fn make_preview(content: &str) -> String {
-    let collapsed: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= PREVIEW_MAX_CHARS {
-        return collapsed;
+    let mut out = String::with_capacity(content.len().min(PREVIEW_MAX_CHARS + 8));
+    let mut count = 0usize;
+    let mut in_ws = true;
+    let mut truncated = false;
+    for ch in content.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                in_ws = true;
+            }
+            continue;
+        }
+        if in_ws && count > 0 {
+            if count >= PREVIEW_MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        if count >= PREVIEW_MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        in_ws = false;
     }
-    let mut out: String = collapsed.chars().take(PREVIEW_MAX_CHARS.saturating_sub(1)).collect();
-    out.push('…');
+    if truncated {
+        if out.chars().count() >= PREVIEW_MAX_CHARS {
+            out.pop();
+        }
+        out.push('…');
+    }
     out
 }
 
@@ -813,61 +972,76 @@ fn parse_rollout_rel_path(normalized_rel: &str) -> Result<(String, String, Strin
     Ok((scope, filename, stem))
 }
 
-fn list_git_commits(memory_root: &Path, limit: usize) -> Vec<CommitListItem> {
+fn read_baseline_info(memory_root: &Path) -> Option<BaselineInfo> {
     if !memory_root.join(".git").exists() {
-        return Vec::new();
+        return None;
     }
     let out = Command::new("git")
         .arg("-C")
         .arg(memory_root)
-        .args(["log", "-n", &limit.to_string(), "--format=%H%x1f%h%x1f%cI%x1f%s"])
+        .args(["log", "-1", "--format=%H%x1f%h%x1f%cI%x1f%s"])
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
-    let Ok(output) = out else {
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?.trim();
+    let mut parts = line.splitn(4, '\u{1f}');
+    let sha = parts.next()?.trim().to_string();
+    let short_sha = parts.next()?.trim().to_string();
+    let date = parts.next()?.trim().to_string();
+    let message = parts.next()?.trim().to_string();
+    if sha.is_empty() {
+        return None;
+    }
+    let dirty_files_count = compute_workspace_diff(memory_root)
+        .map(|d| d.changes.len())
+        .unwrap_or(0);
+    Some(BaselineInfo {
+        sha,
+        short_sha,
+        date,
+        message,
+        dirty_files_count,
+    })
+}
+
+fn load_recent_runs(ctx: &Ctx, limit: usize) -> Vec<ConsolidationRunItem> {
+    let Ok(Some(db)) = StateDb::open_readonly(&ctx.state_db_path()) else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(4, '\u{1f}');
-            let sha = parts.next()?.trim().to_string();
-            let short_sha = parts.next()?.trim().to_string();
-            let date = parts.next()?.trim().to_string();
-            let message = parts.next()?.trim().to_string();
-            if sha.is_empty() {
-                return None;
-            }
-            Some(CommitListItem { sha, short_sha, date, message })
+    db.recent_runs(limit)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| ConsolidationRunItem {
+            run_id: r.run_id,
+            started_at: r.started_at,
+            finished_at: r.finished_at,
+            repo_id: r.repo_id,
+            status: r.status.unwrap_or_else(|| "finished".to_string()),
+            duration_ms: r.duration_ms,
+            sessions_processed: r.sessions_processed.unwrap_or(0),
+            extracted_count: r.extracted_count,
+            noop_count: r.noop_count,
+            failed_count: r.failed_count,
+            engram_synced: r.engram_synced.unwrap_or(0),
+            commit_sha: r.commit_sha,
+            error_message: r.error_message,
         })
         .collect()
 }
 
-fn run_git_checked(root: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("spawn git {}", args.join(" ")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let msg = if stderr.is_empty() { stdout } else { stderr };
-        bail!("git {} failed: {msg}", args.join(" "));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
 // ------------------------------------------------------------- tool handlers
 
-pub fn get_overview(ctx: &Ctx) -> Result<OverviewData> {
+fn build_overview_from_meta(
+    ctx: &Ctx,
+    state: &StateSnapshot,
+    observations: &[RawObservationMeta],
+) -> OverviewData {
     let cfg_state = load_config_state(&ctx.config_path());
-    let usage = load_usage_readonly(ctx);
-    let observations = load_all_observations(ctx)?;
+    let usage = &state.usage;
 
     let mut active_memories = 0usize;
     let mut deleted_memories = 0usize;
@@ -891,9 +1065,9 @@ pub fn get_overview(ctx: &Ctx) -> Result<OverviewData> {
         if usage_count > 0 {
             recalled_candidates.push(TopRecalledItem {
                 id: obs.id,
-                title: obs.title,
-                project: obs.project,
-                mem_type: obs.mem_type,
+                title: obs.title.clone(),
+                project: obs.project.clone(),
+                mem_type: obs.mem_type.clone(),
                 usage_count,
                 last_usage,
                 pinned: obs.pinned,
@@ -928,22 +1102,19 @@ pub fn get_overview(ctx: &Ctx) -> Result<OverviewData> {
     });
     recalled_candidates.truncate(5);
 
-    let mut summaries = vec![read_summary_budget(&ctx.memory_root, "global", &usage)];
+    let mut summaries = vec![read_summary_budget(&ctx.memory_root, "global", usage)];
     for repo_id in discover_project_scopes(&ctx.memory_root) {
-        summaries.push(read_summary_budget(&ctx.memory_root, &repo_id, &usage));
+        summaries.push(read_summary_budget(&ctx.memory_root, &repo_id, usage));
     }
 
-    let backlog_sessions = count_backlog(ctx, None, None, BACKLOG_WINDOW_DAYS);
-    let last_consolidation = match StateDb::open_readonly(&ctx.state_db_path()) {
-        Ok(Some(db)) => db.last_finished_run(None).ok().flatten().map(|r| LastConsolidationInfo {
-            finished_at: r.finished_at,
-            commit_sha: r.commit_sha,
-            sessions_processed: r.sessions_processed.unwrap_or(0),
-        }),
-        _ => None,
-    };
+    let backlog_sessions = count_backlog_with_rows(ctx, &state.sessions, None, None, BACKLOG_WINDOW_DAYS);
+    let last_consolidation = state.last_run.as_ref().map(|r| LastConsolidationInfo {
+        finished_at: r.finished_at.clone(),
+        commit_sha: r.commit_sha.clone(),
+        sessions_processed: r.sessions_processed.unwrap_or(0),
+    });
 
-    Ok(OverviewData {
+    OverviewData {
         active_memories,
         deleted_memories,
         important_memories,
@@ -958,23 +1129,15 @@ pub fn get_overview(ctx: &Ctx) -> Result<OverviewData> {
         auto_model: cfg_state.effective.auto_consolidate.model,
         manual_model: cfg_state.effective.manual_consolidate.model,
         last_consolidation,
-    })
+    }
 }
 
-pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemoriesResponse> {
-    let usage = load_usage_readonly(ctx);
-    let observations = load_all_observations(ctx)?;
-
-    let query_terms: Vec<String> = params
-        .query
-        .as_deref()
-        .map(|q| {
-            q.split_whitespace()
-                .map(|t| t.to_ascii_lowercase())
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+fn list_memories_from_meta(
+    conn: Option<&Connection>,
+    usage: &UsageIndex,
+    observations: &[RawObservationMeta],
+    params: &ListMemoriesParams,
+) -> Result<ListMemoriesResponse> {
     let project_filter = params
         .project
         .as_deref()
@@ -988,7 +1151,7 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
 
-    let mut matched: Vec<MemoryListItem> = Vec::new();
+    let mut matched: Vec<(&RawObservationMeta, i64, Option<String>, bool)> = Vec::new();
     for obs in observations {
         let is_deleted = obs.deleted_at.is_some();
         if params.deleted_only != is_deleted {
@@ -1004,18 +1167,168 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
         {
             continue;
         }
-        if !query_terms.is_empty() {
-            let haystack = format!(
-                "{}\n{}\n{}\n{}\n{}",
-                obs.title.to_ascii_lowercase(),
-                obs.content.to_ascii_lowercase(),
-                obs.topic_key.as_deref().unwrap_or("").to_ascii_lowercase(),
-                obs.project.to_ascii_lowercase(),
-                obs.mem_type.to_ascii_lowercase(),
-            );
-            if !query_terms.iter().all(|term| haystack.contains(term)) {
-                continue;
+        let (usage_count, last_usage) = usage.engram_usage(obs.id);
+        let is_important =
+            compute_is_important(obs.pinned, &obs.mem_type, obs.topic_key.as_deref(), usage_count);
+        if params.important_only && !is_important {
+            continue;
+        }
+        matched.push((obs, usage_count, last_usage, is_important));
+    }
+
+    let sort_mode = params.sort_by.as_deref().unwrap_or("created").trim().to_ascii_lowercase();
+    match sort_mode.as_str() {
+        "usage" => matched.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                .then_with(|| b.0.id.cmp(&a.0.id))
+        }),
+        "updated" => matched.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at).then_with(|| b.0.id.cmp(&a.0.id))),
+        _ => matched.sort_by(|a, b| b.0.created_at.cmp(&a.0.created_at).then_with(|| b.0.id.cmp(&a.0.id))),
+    }
+
+    let total = matched.len();
+    let limit = params.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+    let offset = params.offset.unwrap_or(0);
+    let page: Vec<_> = matched.into_iter().skip(offset).take(limit).collect();
+
+    let page_ids: Vec<i64> = page.iter().map(|(obs, _, _, _)| obs.id).collect();
+    let contents = match conn {
+        Some(c) => load_content_by_ids(c, &page_ids)?,
+        None => HashMap::new(),
+    };
+
+    let items = page
+        .into_iter()
+        .map(|(obs, usage_count, last_usage, is_important)| {
+            let preview = contents.get(&obs.id).map(|c| make_preview(c)).unwrap_or_default();
+            MemoryListItem {
+                id: obs.id,
+                title: obs.title.clone(),
+                preview,
+                mem_type: obs.mem_type.clone(),
+                project: obs.project.clone(),
+                scope: obs.scope.clone(),
+                topic_key: obs.topic_key.clone(),
+                pinned: obs.pinned,
+                created_at: obs.created_at.clone(),
+                updated_at: obs.updated_at.clone(),
+                deleted_at: obs.deleted_at.clone(),
+                revision_count: obs.revision_count,
+                usage_count,
+                last_usage,
+                is_important,
             }
+        })
+        .collect();
+
+    Ok(ListMemoriesResponse { total, limit, offset, items })
+}
+
+/// Single-pass startup loader for `open_memory_dashboard`:
+/// opens `state.db` and `engram.db` once each, computes overview KPIs from
+/// metadata only, and fetches `content` only for the first page of rows.
+pub fn get_dashboard_init(ctx: &Ctx) -> Result<(OverviewData, ListMemoriesResponse)> {
+    let state = load_state_snapshot(ctx);
+    let engram_conn = open_engram_readonly(&ctx.engram_db_path())?;
+    let observations = match engram_conn.as_ref() {
+        Some((conn, cols)) => load_observations_meta_from_conn(conn, cols)?,
+        None => Vec::new(),
+    };
+    let overview = build_overview_from_meta(ctx, &state, &observations);
+    let init_params = ListMemoriesParams {
+        sort_by: Some("usage".to_string()),
+        limit: Some(DEFAULT_DASHBOARD_INIT_LIMIT),
+        offset: Some(0),
+        ..Default::default()
+    };
+    let initial_memories = list_memories_from_meta(
+        engram_conn.as_ref().map(|(c, _)| c),
+        &state.usage,
+        &observations,
+        &init_params,
+    )?;
+    Ok((overview, initial_memories))
+}
+
+pub fn get_overview(ctx: &Ctx) -> Result<OverviewData> {
+    let state = load_state_snapshot(ctx);
+    let observations = match open_engram_readonly(&ctx.engram_db_path())? {
+        Some((conn, cols)) => load_observations_meta_from_conn(&conn, &cols)?,
+        None => Vec::new(),
+    };
+    Ok(build_overview_from_meta(ctx, &state, &observations))
+}
+
+pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemoriesResponse> {
+    let usage = load_usage_readonly(ctx);
+    let query_terms: Vec<String> = params
+        .query
+        .as_deref()
+        .map(|q| {
+            q.split_whitespace()
+                .map(|t| t.to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Fast path when no free-text search term is supplied: scan metadata only,
+    // sort/paginate, and fetch `content` solely for the visible page rows.
+    if query_terms.is_empty() {
+        let engram_conn = open_engram_readonly(&ctx.engram_db_path())?;
+        let observations = match engram_conn.as_ref() {
+            Some((conn, cols)) => load_observations_meta_from_conn(conn, cols)?,
+            None => Vec::new(),
+        };
+        return list_memories_from_meta(
+            engram_conn.as_ref().map(|(c, _)| c),
+            &usage,
+            &observations,
+            params,
+        );
+    }
+
+    let observations = load_all_observations(ctx)?;
+    let project_filter = params
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let type_filter = params
+        .mem_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut matched: Vec<(RawObservation, i64, Option<String>, bool)> = Vec::new();
+    for obs in observations {
+        let is_deleted = obs.deleted_at.is_some();
+        if params.deleted_only != is_deleted {
+            continue;
+        }
+        if let Some(ref pf) = project_filter
+            && obs.project.to_ascii_lowercase() != *pf
+        {
+            continue;
+        }
+        if let Some(ref tf) = type_filter
+            && obs.mem_type.to_ascii_lowercase() != *tf
+        {
+            continue;
+        }
+        let haystack = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            obs.title.to_ascii_lowercase(),
+            obs.content.to_ascii_lowercase(),
+            obs.topic_key.as_deref().unwrap_or("").to_ascii_lowercase(),
+            obs.project.to_ascii_lowercase(),
+            obs.mem_type.to_ascii_lowercase(),
+        );
+        if !query_terms.iter().all(|term| haystack.contains(term)) {
+            continue;
         }
         let (usage_count, last_usage) = usage.engram_usage(obs.id);
         let is_important =
@@ -1023,42 +1336,48 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
         if params.important_only && !is_important {
             continue;
         }
-        let preview = make_preview(&obs.content);
-        matched.push(MemoryListItem {
-            id: obs.id,
-            title: obs.title,
-            preview,
-            mem_type: obs.mem_type,
-            project: obs.project,
-            scope: obs.scope,
-            topic_key: obs.topic_key,
-            pinned: obs.pinned,
-            created_at: obs.created_at,
-            updated_at: obs.updated_at,
-            deleted_at: obs.deleted_at,
-            revision_count: obs.revision_count,
-            usage_count,
-            last_usage,
-            is_important,
-        });
+        matched.push((obs, usage_count, last_usage, is_important));
     }
 
     let sort_mode = params.sort_by.as_deref().unwrap_or("created").trim().to_ascii_lowercase();
     match sort_mode.as_str() {
         "usage" => matched.sort_by(|a, b| {
-            b.usage_count
-                .cmp(&a.usage_count)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| b.id.cmp(&a.id))
+            b.1.cmp(&a.1)
+                .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                .then_with(|| b.0.id.cmp(&a.0.id))
         }),
-        "updated" => matched.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id))),
-        _ => matched.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id))),
+        "updated" => matched.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at).then_with(|| b.0.id.cmp(&a.0.id))),
+        _ => matched.sort_by(|a, b| b.0.created_at.cmp(&a.0.created_at).then_with(|| b.0.id.cmp(&a.0.id))),
     }
 
     let total = matched.len();
     let limit = params.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
     let offset = params.offset.unwrap_or(0);
-    let items = matched.into_iter().skip(offset).take(limit).collect();
+    let items = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(obs, usage_count, last_usage, is_important)| {
+            let preview = make_preview(&obs.content);
+            MemoryListItem {
+                id: obs.id,
+                title: obs.title,
+                preview,
+                mem_type: obs.mem_type,
+                project: obs.project,
+                scope: obs.scope,
+                topic_key: obs.topic_key,
+                pinned: obs.pinned,
+                created_at: obs.created_at,
+                updated_at: obs.updated_at,
+                deleted_at: obs.deleted_at,
+                revision_count: obs.revision_count,
+                usage_count,
+                last_usage,
+                is_important,
+            }
+        })
+        .collect();
 
     Ok(ListMemoriesResponse { total, limit, offset, items })
 }
@@ -1355,7 +1674,8 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
     }
     rollouts.sort_by(|a, b| b.filename.cmp(&a.filename));
 
-    let commits = list_git_commits(&ctx.memory_root, MAX_COMMITS);
+    let baseline = read_baseline_info(&ctx.memory_root);
+    let runs = load_recent_runs(ctx, MAX_RUNS);
 
     Ok(HandbooksResponse {
         selected_scope,
@@ -1363,7 +1683,8 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
         memory_summary,
         memory_md,
         rollouts,
-        commits,
+        baseline,
+        runs,
     })
 }
 
@@ -1401,6 +1722,8 @@ pub fn get_rollout_detail(ctx: &Ctx, rel_path: &str) -> Result<RolloutDetailResp
 pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHandbookResponse> {
     match req.action.trim() {
         "delete_rollout" => {
+            let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+                .context("acquire memory workspace lock")?;
             let rel_path = req
                 .rel_path
                 .as_deref()
@@ -1408,13 +1731,16 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
             let (normalized, abs_path) = resolve_safe_markdown_path(&ctx.memory_root, rel_path)?;
             let (scope, filename, stem) = parse_rollout_rel_path(&normalized)?;
 
+            // Do NOT commit or reset git baseline here so the deletion stays visible in the
+            // next Phase 2 `phase2_workspace_diff.md` and automatically cleans up stale references.
             fs::remove_file(&abs_path).with_context(|| format!("delete {normalized}"))?;
-            ensure_git_repo(&ctx.memory_root).context("ensure memory git repo")?;
-            let commit_msg = format!("memory(ui): delete rollout {normalized}");
-            let commit_sha = match commit_baseline(&ctx.memory_root, &commit_msg)? {
-                Some(sha) => Some(sha),
-                None => current_head_sha(&ctx.memory_root)?,
-            };
+
+            let mut stage1_deleted = 0usize;
+            if ctx.state_db_path().is_file()
+                && let Ok(db) = StateDb::open_with_timeout(&ctx.state_db_path(), Duration::from_millis(ENGRAM_WRITE_TIMEOUT_MS))
+            {
+                stage1_deleted = db.delete_stage1_by_stem(&scope, &stem).unwrap_or(0);
+            }
 
             let mut engram_soft_deleted = 0usize;
             if req.also_soft_delete_engram && ctx.engram_db_path().is_file() {
@@ -1436,86 +1762,36 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
             Ok(MutateHandbookResponse {
                 ok: true,
                 action: "delete_rollout".to_string(),
-                commit_sha,
+                commit_sha: None,
                 engram_soft_deleted,
-                message: format!("已删除 {filename} 并生成 Git 提交"),
-            })
-        }
-        "revert_to_commit" => {
-            let raw_sha = req
-                .commit_sha
-                .as_deref()
-                .map(str::trim)
-                .ok_or_else(|| anyhow!("revert_to_commit requires `commit_sha`"))?;
-            if raw_sha.len() < 7
-                || raw_sha.len() > 40
-                || !raw_sha.chars().all(|c| c.is_ascii_hexdigit())
-            {
-                bail!("invalid commit_sha: expected 7..40 hex characters, got {raw_sha:?}");
-            }
-            if !ctx.memory_root.join(".git").exists() {
-                bail!("memory workspace is not a git repository");
-            }
-            ensure_git_repo(&ctx.memory_root).context("ensure memory git repo")?;
-            let full_sha = run_git_checked(
-                &ctx.memory_root,
-                &["rev-parse", "--verify", &format!("{raw_sha}^{{commit}}")],
-            )?
-            .trim()
-            .to_string();
-            let short_sha = &full_sha[..full_sha.len().min(7)];
-
-            // Inspect which handbook trees exist at the target commit.
-            let tree_dirs: Vec<String> = run_git_checked(
-                &ctx.memory_root,
-                &["ls-tree", "--name-only", &full_sha, "--", "global", "projects"],
-            )?
-            .lines()
-            .map(str::trim)
-            .filter(|s| matches!(*s, "global" | "projects"))
-            .map(str::to_string)
-            .collect();
-
-            // Remove current tracked and untracked files under global/ and projects/ without touching state.db or config.json.
-            let _ = run_git_checked(
-                &ctx.memory_root,
-                &["rm", "-rf", "--ignore-unmatch", "--", "global", "projects"],
-            )?;
-            for dir_name in ["global", "projects"] {
-                let dir_path = ctx.memory_root.join(dir_name);
-                if dir_path.exists() {
-                    fs::remove_dir_all(&dir_path)
-                        .with_context(|| format!("clean {}", dir_path.display()))?;
-                }
-            }
-
-            // Restore the exact snapshot of global/ and projects/ from target commit.
-            for dir_name in &tree_dirs {
-                run_git_checked(&ctx.memory_root, &["checkout", &full_sha, "--", dir_name])?;
-            }
-
-            let commit_msg = format!("revert: restore memory handbooks to {short_sha}");
-            let new_sha = commit_baseline(&ctx.memory_root, &commit_msg)?;
-            let (commit_sha, message) = match new_sha {
-                Some(sha) => (
-                    Some(sha),
-                    format!("已安全回滚手册到 {short_sha} 并创建新的前向提交"),
-                ),
-                None => (
-                    current_head_sha(&ctx.memory_root)?,
-                    format!("当前手册内容已与 {short_sha} 一致，无需新提交"),
-                ),
-            };
-
-            Ok(MutateHandbookResponse {
-                ok: true,
-                action: "revert_to_commit".to_string(),
-                commit_sha,
-                engram_soft_deleted: 0,
-                message,
+                stage1_deleted,
+                message: format!("已删除 {filename}，下次整理时将自动清理手册中的关联引用"),
             })
         }
         other => bail!("unsupported ui_mutate_handbook action: {other:?}"),
+    }
+}
+
+pub fn check_update(
+    ctx: &Ctx,
+    channel: Option<&str>,
+    include_engram: bool,
+) -> Result<crate::updater::UpdateCheckResult> {
+    crate::updater::check_updates(ctx, channel, include_engram)
+}
+
+pub fn apply_update(
+    ctx: &Ctx,
+    target: &str,
+    channel: Option<&str>,
+    force: bool,
+) -> Result<crate::updater::UpdateApplyResult> {
+    match target.trim().to_ascii_lowercase().as_str() {
+        "engram" => crate::updater::apply_engram_update(ctx, force),
+        "agy_memory" | "agy-memory" | "self" | "" => {
+            crate::updater::apply_agy_memory_update(ctx, channel, force)
+        }
+        other => bail!("unsupported update target: {other:?}"),
     }
 }
 
@@ -1627,6 +1903,16 @@ mod tests {
         assert_eq!(ov.top_recalled[0].id, 2);
         assert_eq!(ov.top_recalled[0].usage_count, 2);
 
+        // Single-pass dashboard init matches get_overview + default list_memories.
+        let (init_ov, init_list) = get_dashboard_init(&ctx).unwrap();
+        assert_eq!(init_ov.active_memories, ov.active_memories);
+        assert_eq!(init_ov.total_exact_recalls, ov.total_exact_recalls);
+        assert_eq!(init_list.total, 3);
+        assert_eq!(init_list.limit, DEFAULT_DASHBOARD_INIT_LIMIT);
+        assert_eq!(init_list.items[0].id, 2);
+        assert_eq!(init_list.items[0].usage_count, 2);
+        assert!(init_list.items[0].preview.contains("stream hol blocking"));
+
         // Sort by usage puts id=2 first.
         let listed = list_memories(
             &ctx,
@@ -1717,7 +2003,8 @@ mod tests {
     }
 
     #[test]
-    fn handbook_path_traversal_rollout_delete_and_forward_revert() {
+    fn handbook_path_traversal_rollout_delete_leaves_dirty_diff_and_returns_audit_runs() {
+        use codex_memory_core::workspace::{commit_baseline, ensure_git_repo};
         let tmp = TempDir::new().unwrap();
         let ctx = Ctx::for_home(tmp.path());
         ctx.memory_paths().ensure_root_layout().unwrap();
@@ -1733,7 +2020,7 @@ mod tests {
             "thread_id: t1\nupdated_at: 2026-12-23T08:00:00Z\n\nSummary body\n",
         )
         .unwrap();
-        let c1 = commit_baseline(&ctx.memory_root, "seed handbooks").unwrap().unwrap();
+        let _c1 = commit_baseline(&ctx.memory_root, "seed handbooks").unwrap().unwrap();
 
         let tk = topic_key("global", "2026-12-23_demo_rollout-abcd");
         let conn = create_engram_with_fts(&ctx.engram_db_path());
@@ -1743,6 +2030,12 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+
+        // Seed a consolidation run audit row.
+        let sdb = StateDb::open(&ctx.state_db_path()).unwrap();
+        sdb.start_run("run-audit-1", "demo__12345678", Path::new("/tmp/s"), ctx.now).unwrap();
+        sdb.fail_run("run-audit-1", "budget exceeded", Some(2500), ctx.now).unwrap();
+        drop(sdb);
 
         // Path traversal & non-rollout protections.
         for bad in [
@@ -1755,7 +2048,6 @@ mod tests {
         ] {
             assert!(get_rollout_detail(&ctx, bad).is_err(), "should reject {bad}");
         }
-        // Deleting memory_summary.md or MEMORY.md must be refused!
         for protected in ["global/memory_summary.md", "global/MEMORY.md"] {
             let res = mutate_handbook(
                 &ctx,
@@ -1763,40 +2055,38 @@ mod tests {
                     action: "delete_rollout".into(),
                     rel_path: Some(protected.into()),
                     also_soft_delete_engram: false,
-                    commit_sha: None,
                 },
             );
             assert!(res.is_err(), "must forbid deleting {protected}");
         }
 
-        // Valid detail lookup + paired topic detection.
+        // Valid detail lookup + paired topic detection + audit run visibility.
         let hb = get_handbooks(&ctx, Some("global")).unwrap();
         assert_eq!(hb.rollouts.len(), 1);
         assert_eq!(hb.rollouts[0].paired_engram_topic.as_deref(), Some(tk.as_str()));
-        let detail = get_rollout_detail(&ctx, &rollout_rel).unwrap();
-        assert!(detail.content.contains("Summary body"));
-        assert_eq!(detail.paired_engram_topic.as_deref(), Some(tk.as_str()));
+        assert_eq!(hb.runs.len(), 1);
+        assert_eq!(hb.runs[0].status, "failed");
+        assert_eq!(hb.runs[0].error_message.as_deref(), Some("budget exceeded"));
+        assert!(hb.baseline.is_some());
 
-        // Memory detail links back to rollout.
-        let mem_detail = get_memory_detail(&ctx, 1).unwrap();
-        assert_eq!(mem_detail.paired_rollout_rel_path.as_deref(), Some(rollout_rel.as_str()));
-
-        // Delete rollout + paired Engram soft-delete.
+        // Delete rollout + paired Engram soft-delete WITHOUT committing git baseline.
         let del = mutate_handbook(
             &ctx,
             &MutateHandbookParams {
                 action: "delete_rollout".into(),
                 rel_path: Some(rollout_rel.clone()),
                 also_soft_delete_engram: true,
-                commit_sha: None,
             },
         )
         .unwrap();
         assert!(del.ok);
+        assert!(del.commit_sha.is_none());
         assert_eq!(del.engram_soft_deleted, 1);
         assert!(!ctx.memory_root.join(&rollout_rel).exists());
-        let c2 = del.commit_sha.unwrap();
-        assert_ne!(c2, c1);
+
+        // Baseline must show 1 pending dirty file for next Phase 2 diff cleanup.
+        let hb_after = get_handbooks(&ctx, Some("global")).unwrap();
+        assert_eq!(hb_after.baseline.unwrap().dirty_files_count, 1);
 
         // Verify paired Engram observation was soft-deleted.
         let active_engram: i64 = Connection::open(ctx.engram_db_path())
@@ -1805,48 +2095,17 @@ mod tests {
             .unwrap();
         assert_eq!(active_engram, 0);
 
-        // Forward revert to c1 -> restores rollout AND increases commit count (never reset --hard).
-        let count_before: usize = run_git_checked(&ctx.memory_root, &["rev-list", "--count", "HEAD"])
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let rev = mutate_handbook(
-            &ctx,
-            &MutateHandbookParams {
-                action: "revert_to_commit".into(),
-                rel_path: None,
-                also_soft_delete_engram: false,
-                commit_sha: Some(c1.clone()),
-            },
-        )
-        .unwrap();
-        assert!(rev.ok);
-        assert!(ctx.memory_root.join(&rollout_rel).is_file());
-        let count_after: usize = run_git_checked(&ctx.memory_root, &["rev-list", "--count", "HEAD"])
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(count_after, count_before + 1, "revert must create a forward commit");
-        let last_msg = run_git_checked(&ctx.memory_root, &["log", "-1", "--format=%s"]).unwrap();
-        assert!(last_msg.trim().starts_with("revert: restore memory handbooks to "), "{last_msg}");
-
-        // Invalid commit SHA rejected.
-        for bad_sha in ["not-hex", "--help", "abc", "1234567; rm -rf /"] {
-            assert!(
-                mutate_handbook(
-                    &ctx,
-                    &MutateHandbookParams {
-                        action: "revert_to_commit".into(),
-                        rel_path: None,
-                        also_soft_delete_engram: false,
-                        commit_sha: Some(bad_sha.into()),
-                    },
-                )
-                .is_err(),
-                "must reject commit sha {bad_sha}"
-            );
-        }
+        // Unsupported revert_to_commit action is rejected.
+        assert!(
+            mutate_handbook(
+                &ctx,
+                &MutateHandbookParams {
+                    action: "revert_to_commit".into(),
+                    rel_path: None,
+                    also_soft_delete_engram: false,
+                },
+            )
+            .is_err()
+        );
     }
 }

@@ -280,7 +280,7 @@ export class DrawerView {
       </div>
     `;
     const footerHtml = `
-      <span class="muted" style="font-size: 12px;">删除将自动生成 Git 提交，可随时安全回滚</span>
+      <span class="muted" style="font-size: 12px;">删除后下次整理将自动清理手册中的关联引用</span>
       <button class="btn btn-danger" type="button" data-drawer-delete-rollout>${ICONS.trash}删除此归档</button>
     `;
     this.host.innerHTML = this.wrapDrawer(escapeHtml(r.filename), bodyHtml, footerHtml);
