@@ -11,6 +11,7 @@ import type {
   MutateMemoryResponse,
   OpenDashboardPayload,
   OverviewData,
+  RestartServerResult,
   RolloutDetail,
   UpdateApplyResult,
   UpdateChannel,
@@ -408,5 +409,9 @@ export class MemoryApiBridge {
     if (params.channel) args.channel = params.channel;
     if (params.force !== undefined) args.force = params.force;
     return this.call<UpdateApplyResult>('ui_apply_update', args);
+  }
+
+  restartServer(): Promise<RestartServerResult> {
+    return this.call<RestartServerResult>('ui_restart_server', {});
   }
 }

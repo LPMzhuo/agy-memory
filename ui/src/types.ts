@@ -301,12 +301,28 @@ export interface EnvOverrideInfo {
   value: string;
 }
 
+export interface RuntimeStatus {
+  running_version: string;
+  binary_path: string | null;
+  binary_stale: boolean;
+  stale_reason: 'deleted' | 'replaced' | null;
+}
+
+export interface RestartServerResult {
+  ok: boolean;
+  restarting: boolean;
+  binary_path: string | null;
+  running_version: string;
+  message: string;
+}
+
 export interface ConfigResponse {
   config: ConfigData;
   effective: ConfigData;
   env_overrides: Record<string, EnvOverrideInfo>;
   config_path: string;
   model_presets: string[];
+  runtime?: RuntimeStatus;
   saved?: boolean;
 }
 

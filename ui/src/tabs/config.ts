@@ -12,6 +12,7 @@ export interface ConfigTabCallbacks {
   onSave: (config: ConfigData) => Promise<void>;
   onCheckUpdate: (channel: UpdateChannel) => Promise<void>;
   onApplyUpdate: (target: 'agy_memory' | 'engram', channel: UpdateChannel) => Promise<void>;
+  onRestartServer: () => Promise<void>;
   onResetDefaults?: () => void;
 }
 
@@ -23,6 +24,7 @@ export interface ConfigViewModel {
   updateCheck: UpdateCheckResult | null;
   checkingUpdate: boolean;
   updatingTarget: 'agy_memory' | 'engram' | null;
+  restarting: boolean;
 }
 
 const CUSTOM_SENTINEL = '__custom__';
@@ -383,9 +385,29 @@ export class ConfigTabView {
 
   private renderUpdateStatus(vm: ConfigViewModel): string {
     const chk = vm.updateCheck;
-    const busy = vm.checkingUpdate || vm.updatingTarget !== null;
+    const rt = vm.data?.runtime;
+    const stale = Boolean(rt?.binary_stale);
+    const busy = vm.checkingUpdate || vm.updatingTarget !== null || vm.restarting;
     const agy = chk?.agy_memory;
     const eng = chk?.engram;
+    const staleBanner = stale
+      ? `<div class="banner banner-warning" style="margin-top:0; margin-bottom:10px;">
+          ${ICONS.warning}
+          <span>检测到磁盘上的 <span class="mono">agy-memory</span> 二进制已更新（当前进程：${escapeHtml(
+            rt?.stale_reason === 'deleted' ? '旧二进制已替换' : 'inode 已变更',
+          )}）。点击「重启后端服务」可原地热切换（保留 stdio 连接）；若界面或工具清单有变化，请同步重开面板或刷新插件。</span>
+        </div>`
+      : '';
+    const runtimeLine = rt
+      ? `<div class="muted" style="font-size:12px; margin-bottom:8px;" title="${escapeHtml(rt.binary_path || '')}">
+          当前运行后端：<span class="mono">v${escapeHtml(rt.running_version)}</span>
+          ${
+            stale
+              ? ' · <span class="badge badge-warning" style="padding:0 6px;font-size:10px;">待重启切换</span>'
+              : ' · <span class="badge badge-success" style="padding:0 6px;font-size:10px;">已同步</span>'
+          }
+        </div>`
+      : '';
     const summaryRows = chk
       ? `
         <div class="meta-grid" style="margin-top: 12px;">
@@ -441,15 +463,20 @@ export class ConfigTabView {
 
     return `
       <div style="border-top: 1px solid var(--border, rgba(128,128,128,0.2)); padding-top: 12px; margin-top: 6px;">
+        ${staleBanner}
+        ${runtimeLine}
         <div class="row-actions" style="flex-wrap: wrap; gap: 8px;">
           <button type="button" class="btn" data-upd-check ${busy ? 'disabled' : ''}>
             ${vm.checkingUpdate ? '正在检查…' : '检查更新'}
           </button>
-          <button type="button" class="btn btn-primary" data-upd-apply-agy ${busy ? 'disabled' : ''}>
+          <button type="button" class="btn ${stale ? '' : 'btn-primary'}" data-upd-apply-agy ${busy ? 'disabled' : ''}>
             ${vm.updatingTarget === 'agy_memory' ? '正在更新…' : '一键更新 agy-memory'}
           </button>
           <button type="button" class="btn" data-upd-apply-engram ${busy ? 'disabled' : ''}>
             ${vm.updatingTarget === 'engram' ? '正在更新…' : '更新 engram 依赖'}
+          </button>
+          <button type="button" class="btn ${stale ? 'btn-primary' : ''}" data-upd-restart ${busy ? 'disabled' : ''} title="原地 exec() 热重启 mcp-ui 后端进程，保留 stdio 连接">
+            ${vm.restarting ? '正在重启…' : '重启后端服务'}
           </button>
         </div>
         ${summaryRows}
@@ -544,6 +571,9 @@ export class ConfigTabView {
     });
     this.container.querySelector('[data-upd-apply-engram]')?.addEventListener('click', () => {
       void this.callbacks.onApplyUpdate('engram', this.draft.update.channel);
+    });
+    this.container.querySelector('[data-upd-restart]')?.addEventListener('click', () => {
+      void this.callbacks.onRestartServer();
     });
 
     this.container.querySelector('[data-cfg-reset]')?.addEventListener('click', () => {

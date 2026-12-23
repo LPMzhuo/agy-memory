@@ -66,7 +66,12 @@ impl Env {
         {
             let mut pipe = child.stdin.take().unwrap();
             if let Some(s) = stdin {
-                pipe.write_all(s.as_bytes()).unwrap();
+                // Commands such as unknown hook events exit without reading stdin; ignore EPIPE.
+                if let Err(err) = pipe.write_all(s.as_bytes())
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    panic!("write stdin: {err}");
+                }
             }
         }
         child.wait_with_output().unwrap()
@@ -839,7 +844,7 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
     assert!(!resps[2]["result"]["contents"][0]["text"].as_str().unwrap().is_empty());
 
     let tools = resps[3]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     let open_tool = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
     assert_eq!(open_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"], json!([{"type":"global","title":"记忆"}]));
 

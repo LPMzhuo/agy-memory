@@ -2,7 +2,7 @@
 //!
 //! Serves the single-file MCP App resource (`ui://agy-memory/app.html`),
 //! registers the left-sidebar `global` entrypoint `open_memory_dashboard`
-//! ("记忆"), and exposes all 11 app-only (`visibility: ["app"]`) tools.
+//! ("记忆"), and exposes all 12 app-only (`visibility: ["app"]`) tools.
 //!
 //! Protocol notes:
 //! - Standard MCP stdio uses newline-delimited JSON on stdin/stdout.
@@ -12,7 +12,10 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::Command;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -21,12 +24,70 @@ use crate::config::{ConfigData, Ctx, ENV_UI_HTML};
 use crate::ui_backend::{
     self, ListMemoriesParams, MutateHandbookParams, MutateMemoryParams,
 };
+use crate::updater::ENV_SELF_BIN;
 
 pub const UI_RESOURCE_URI: &str = "ui://agy-memory/app.html";
 pub const UI_RESOURCE_MIME: &str = "text/html;profile=mcp-app";
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const SERVER_NAME: &str = "agy-memory-ui";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Internal marker passed across in-place `exec()` so the new image emits `notifications/tools/list_changed` once.
+const ENV_MCP_UI_RESTARTED: &str = "AGY_MEMORY_MCP_UI_RESTARTED";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostResponseAction {
+    None,
+    ExecRestart,
+}
+
+/// Resolve the on-disk `agy-memory` binary path to check staleness and `exec()` into.
+pub fn resolve_restart_binary() -> Result<PathBuf> {
+    if let Ok(raw) = std::env::var(ENV_SELF_BIN) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    let exe = std::env::current_exe()?;
+    let raw = exe.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(exe)
+}
+
+/// Inspect whether the running `mcp-ui` process image differs from the on-disk binary.
+pub fn binary_runtime_status() -> Value {
+    let exe = std::env::current_exe().ok();
+    let target = resolve_restart_binary().ok();
+    let deleted_suffix = exe
+        .as_ref()
+        .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+        .unwrap_or(false);
+
+    let (binary_stale, stale_reason) = if deleted_suffix {
+        (true, Some("deleted"))
+    } else if let (Some(running_path), Some(disk_path)) = (exe.as_ref(), target.as_ref()) {
+        match (fs::metadata(running_path), fs::metadata(disk_path)) {
+            (Ok(r_meta), Ok(d_meta))
+                if r_meta.dev() != d_meta.dev() || r_meta.ino() != d_meta.ino() =>
+            {
+                (true, Some("replaced"))
+            }
+            _ => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+
+    json!({
+        "running_version": SERVER_VERSION,
+        "binary_path": target.as_ref().map(|p| p.display().to_string()),
+        "binary_stale": binary_stale,
+        "stale_reason": stale_reason,
+    })
+}
 
 /// Embedded single-file HTML built from `ui/` via Vite + `vite-plugin-singlefile`.
 const EMBEDDED_UI_HTML: &str = include_str!("../../../ui/dist/index.html");
@@ -256,6 +317,16 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false
             },
             "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_restart_server",
+            "description": "In-place exec() restart of the agy-memory mcp-ui backend onto the latest on-disk binary, preserving stdio pipes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
         }
     ])
 }
@@ -298,12 +369,12 @@ fn tool_err(message: impl Into<String>) -> Value {
     })
 }
 
-fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64, String)> {
+fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64, String)>, PostResponseAction) {
     // Refresh timestamp on every request in a long-running stdio server.
     let mut live_ctx = ctx.clone();
     live_ctx.now = chrono::Utc::now();
 
-    match name {
+    let res = match name {
         "open_memory_dashboard" => match ui_backend::get_dashboard_init(&live_ctx) {
             Ok((overview, initial_memories)) => {
                 let text = format!(
@@ -333,7 +404,7 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
         "ui_list_memories" => {
             let params: ListMemoriesParams = match serde_json::from_value(args) {
                 Ok(p) => p,
-                Err(err) => return Ok(tool_err(format!("invalid ui_list_memories params: {err}"))),
+                Err(err) => return (Ok(tool_err(format!("invalid ui_list_memories params: {err}"))), PostResponseAction::None),
             };
             match ui_backend::list_memories(&live_ctx, &params) {
                 Ok(resp) => {
@@ -345,7 +416,7 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
         }
         "ui_get_memory_detail" => {
             let Some(id) = args.get("id").and_then(Value::as_i64) else {
-                return Ok(tool_err("ui_get_memory_detail requires integer `id`"));
+                return (Ok(tool_err("ui_get_memory_detail requires integer `id`")), PostResponseAction::None);
             };
             match ui_backend::get_memory_detail(&live_ctx, id) {
                 Ok(resp) => {
@@ -358,7 +429,7 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
         "ui_mutate_memory" => {
             let params: MutateMemoryParams = match serde_json::from_value(args) {
                 Ok(p) => p,
-                Err(err) => return Ok(tool_err(format!("invalid ui_mutate_memory params: {err}"))),
+                Err(err) => return (Ok(tool_err(format!("invalid ui_mutate_memory params: {err}"))), PostResponseAction::None),
             };
             match ui_backend::mutate_memory(&live_ctx, &params) {
                 Ok(resp) => {
@@ -388,7 +459,7 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
         }
         "ui_get_rollout_detail" => {
             let Some(rel_path) = args.get("rel_path").and_then(Value::as_str) else {
-                return Ok(tool_err("ui_get_rollout_detail requires string `rel_path`"));
+                return (Ok(tool_err("ui_get_rollout_detail requires string `rel_path`")), PostResponseAction::None);
             };
             match ui_backend::get_rollout_detail(&live_ctx, rel_path) {
                 Ok(resp) => {
@@ -401,7 +472,7 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
         "ui_mutate_handbook" => {
             let params: MutateHandbookParams = match serde_json::from_value(args) {
                 Ok(p) => p,
-                Err(err) => return Ok(tool_err(format!("invalid ui_mutate_handbook params: {err}"))),
+                Err(err) => return (Ok(tool_err(format!("invalid ui_mutate_handbook params: {err}"))), PostResponseAction::None),
             };
             match ui_backend::mutate_handbook(&live_ctx, &params) {
                 Ok(resp) => {
@@ -413,22 +484,31 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
         }
         "ui_get_config" => {
             let state = ui_backend::get_config(&live_ctx);
+            let mut payload = serde_json::to_value(&state).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("runtime".to_string(), binary_runtime_status());
+            }
             let text = format!(
                 "当前配置：auto={}, manual={}",
                 state.effective.auto_consolidate.model, state.effective.manual_consolidate.model
             );
-            Ok(tool_ok(text, serde_json::to_value(state).unwrap_or_else(|_| json!({}))))
+            Ok(tool_ok(text, payload))
         }
         "ui_save_config" => {
             let Some(cfg_val) = args.get("config").cloned() else {
-                return Ok(tool_err("ui_save_config requires `config` object"));
+                return (Ok(tool_err("ui_save_config requires `config` object")), PostResponseAction::None);
             };
             let cfg: ConfigData = match serde_json::from_value(cfg_val) {
                 Ok(c) => c,
-                Err(err) => return Ok(tool_err(format!("invalid config payload: {err}"))),
+                Err(err) => return (Ok(tool_err(format!("invalid config payload: {err}"))), PostResponseAction::None),
             };
             match ui_backend::save_config(&live_ctx, &cfg) {
-                Ok(structured) => Ok(tool_ok("配置已保存并立即生效。", structured)),
+                Ok(mut structured) => {
+                    if let Some(obj) = structured.as_object_mut() {
+                        obj.insert("runtime".to_string(), binary_runtime_status());
+                    }
+                    Ok(tool_ok("配置已保存并立即生效。", structured))
+                }
                 Err(err) => Ok(tool_err(format!("{err:#}"))),
             }
         }
@@ -455,7 +535,7 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
         }
         "ui_apply_update" => {
             let Some(target) = args.get("target").and_then(Value::as_str) else {
-                return Ok(tool_err("ui_apply_update requires string `target`"));
+                return (Ok(tool_err("ui_apply_update requires string `target`")), PostResponseAction::None);
             };
             let channel = args.get("channel").and_then(Value::as_str);
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
@@ -464,18 +544,41 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, (i64,
                 Err(err) => Ok(tool_err(format!("{err:#}"))),
             }
         }
+        "ui_restart_server" => match resolve_restart_binary() {
+            Ok(target) if target.is_file() => {
+                let payload = json!({
+                    "ok": true,
+                    "restarting": true,
+                    "binary_path": target.display().to_string(),
+                    "running_version": SERVER_VERSION,
+                    "message": "正在原地热重启 agy-memory mcp-ui 后端服务…"
+                });
+                return (
+                    Ok(tool_ok("正在原地热重启 agy-memory mcp-ui 后端服务…", payload)),
+                    PostResponseAction::ExecRestart,
+                );
+            }
+            Ok(target) => Ok(tool_err(format!(
+                "找不到可重启的二进制文件：{}",
+                target.display()
+            ))),
+            Err(err) => Ok(tool_err(format!("解析二进制路径失败：{err:#}"))),
+        },
         unknown => Err((-32602, format!("unknown tool: {unknown}"))),
-    }
+    };
+    (res, PostResponseAction::None)
 }
 
-/// Handle a single JSON-RPC 2.0 message; returns `None` for notifications.
-pub fn handle_jsonrpc_message(ctx: &Ctx, msg: &Value) -> Option<Value> {
+/// Handle a single JSON-RPC 2.0 message, returning an optional response and post-flush action.
+pub fn handle_jsonrpc_message_with_action(ctx: &Ctx, msg: &Value) -> (Option<Value>, PostResponseAction) {
     let method = msg.get("method").and_then(Value::as_str);
     // JSON-RPC notification (no `id` field): do not reply.
-    let id = msg.get("id")?.clone();
+    let Some(id) = msg.get("id").cloned() else {
+        return (None, PostResponseAction::None);
+    };
 
     let Some(method) = method else {
-        return Some(err_response(id, -32600, "Invalid Request: missing method"));
+        return (Some(err_response(id, -32600, "Invalid Request: missing method")), PostResponseAction::None);
     };
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
@@ -486,74 +589,104 @@ pub fn handle_jsonrpc_message(ctx: &Ctx, msg: &Value) -> Option<Value> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            Some(ok_response(
-                id,
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": {
-                        "tools": {},
-                        "resources": {}
-                    },
-                    "serverInfo": {
-                        "name": SERVER_NAME,
-                        "version": SERVER_VERSION
-                    }
-                }),
-            ))
-        }
-        "ping" => Some(ok_response(id, json!({}))),
-        "resources/list" => Some(ok_response(
-            id,
-            json!({
-                "resources": [
-                    {
-                        "uri": UI_RESOURCE_URI,
-                        "name": "记忆管理面板",
-                        "description": "Antigravity 双层记忆总览、手册管理与整理模型配置界面",
-                        "mimeType": UI_RESOURCE_MIME,
-                        "_meta": {
-                            "ui": { "prefersBorder": false }
+            (
+                Some(ok_response(
+                    id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": {
+                            "tools": { "listChanged": true },
+                            "resources": {}
+                        },
+                        "serverInfo": {
+                            "name": SERVER_NAME,
+                            "version": SERVER_VERSION
                         }
-                    }
-                ]
-            }),
-        )),
-        "resources/templates/list" => Some(ok_response(id, json!({ "resourceTemplates": [] }))),
-        "resources/read" => {
-            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            if uri != UI_RESOURCE_URI {
-                return Some(err_response(id, -32002, format!("Resource not found: {uri}")));
-            }
-            let html = load_ui_html();
+                    }),
+                )),
+                PostResponseAction::None,
+            )
+        }
+        "ping" => (Some(ok_response(id, json!({}))), PostResponseAction::None),
+        "resources/list" => (
             Some(ok_response(
                 id,
                 json!({
-                    "contents": [
+                    "resources": [
                         {
                             "uri": UI_RESOURCE_URI,
+                            "name": "记忆管理面板",
+                            "description": "Antigravity 双层记忆总览、手册管理与整理模型配置界面",
                             "mimeType": UI_RESOURCE_MIME,
-                            "text": html.as_ref(),
                             "_meta": {
                                 "ui": { "prefersBorder": false }
                             }
                         }
                     ]
                 }),
-            ))
+            )),
+            PostResponseAction::None,
+        ),
+        "resources/templates/list" => (
+            Some(ok_response(id, json!({ "resourceTemplates": [] }))),
+            PostResponseAction::None,
+        ),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            if uri != UI_RESOURCE_URI {
+                return (
+                    Some(err_response(id, -32002, format!("Resource not found: {uri}"))),
+                    PostResponseAction::None,
+                );
+            }
+            let html = load_ui_html();
+            (
+                Some(ok_response(
+                    id,
+                    json!({
+                        "contents": [
+                            {
+                                "uri": UI_RESOURCE_URI,
+                                "mimeType": UI_RESOURCE_MIME,
+                                "text": html.as_ref(),
+                                "_meta": {
+                                    "ui": { "prefersBorder": false }
+                                }
+                            }
+                        ]
+                    }),
+                )),
+                PostResponseAction::None,
+            )
         }
-        "tools/list" => Some(ok_response(id, json!({ "tools": tool_definitions() }))),
+        "tools/list" => (
+            Some(ok_response(id, json!({ "tools": tool_definitions() }))),
+            PostResponseAction::None,
+        ),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return Some(err_response(id, -32602, "Invalid params: missing tool name"));
+                return (
+                    Some(err_response(id, -32602, "Invalid params: missing tool name")),
+                    PostResponseAction::None,
+                );
             };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match dispatch_tool_call(ctx, name, args) {
-                Ok(result) => Some(ok_response(id, result)),
-                Err((code, message)) => Some(err_response(id, code, message)),
+            let (result, action) = dispatch_tool_call(ctx, name, args);
+            match result {
+                Ok(res) => (Some(ok_response(id, res)), action),
+                Err((code, message)) => (Some(err_response(id, code, message)), PostResponseAction::None),
             }
         }
-        other => Some(err_response(id, -32601, format!("Method not found: {other}"))),
+        other => (
+            Some(err_response(id, -32601, format!("Method not found: {other}"))),
+            PostResponseAction::None,
+        ),
     }
+}
+
+/// Handle a single JSON-RPC 2.0 message; returns `None` for notifications.
+pub fn handle_jsonrpc_message(ctx: &Ctx, msg: &Value) -> Option<Value> {
+    handle_jsonrpc_message_with_action(ctx, msg).0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -614,7 +747,17 @@ fn write_frame<W: Write>(writer: &mut W, framing: Framing, payload: &Value) -> i
 }
 
 /// Run the MCP stdio loop against arbitrary reader/writer streams (used by tests & main).
-pub fn serve_io<R: Read, W: Write>(ctx: &Ctx, input: R, mut output: W) -> Result<()> {
+pub fn serve_io<R: Read, W: Write>(ctx: &Ctx, input: R, output: W) -> Result<()> {
+    let _ = serve_io_with_restart(ctx, input, output, false)?;
+    Ok(())
+}
+
+fn serve_io_with_restart<R: Read, W: Write>(
+    ctx: &Ctx,
+    input: R,
+    mut output: W,
+    allow_exec_restart: bool,
+) -> Result<Option<Framing>> {
     let mut reader = BufReader::new(input);
     while let Some((framing, raw)) = read_next_frame(&mut reader)? {
         let parsed: Value = match serde_json::from_str(&raw) {
@@ -625,18 +768,65 @@ pub fn serve_io<R: Read, W: Write>(ctx: &Ctx, input: R, mut output: W) -> Result
                 continue;
             }
         };
-        if let Some(resp) = handle_jsonrpc_message(ctx, &parsed) {
+        let (resp, action) = handle_jsonrpc_message_with_action(ctx, &parsed);
+        if let Some(resp) = resp {
             write_frame(&mut output, framing, &resp)?;
         }
+        if allow_exec_restart && action == PostResponseAction::ExecRestart {
+            return Ok(Some(framing));
+        }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn exec_restart(framing: Framing) -> io::Error {
+    let target = match resolve_restart_binary() {
+        Ok(p) => p,
+        Err(err) => return io::Error::other(format!("resolve restart binary: {err}")),
+    };
+    let tag = match framing {
+        Framing::ContentLength => "cl",
+        Framing::NewlineJson => "nl",
+    };
+    Command::new(target)
+        .arg("mcp-ui")
+        .env(ENV_MCP_UI_RESTARTED, tag)
+        .exec()
 }
 
 /// Entrypoint for `agy-memory mcp-ui`.
 pub fn run_stdio_server(ctx: &Ctx) -> Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    serve_io(ctx, stdin.lock(), stdout.lock())
+    if let Ok(tag) = std::env::var(ENV_MCP_UI_RESTARTED) {
+        // SAFETY: `run_stdio_server` runs single-threaded at process start before any worker threads exist.
+        unsafe { std::env::remove_var(ENV_MCP_UI_RESTARTED) };
+        let framing = if tag == "cl" {
+            Framing::ContentLength
+        } else {
+            Framing::NewlineJson
+        };
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        let _ = write_frame(
+            &mut out,
+            framing,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed"
+            }),
+        );
+    }
+
+    loop {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        match serve_io_with_restart(ctx, stdin.lock(), stdout.lock(), true)? {
+            Some(framing) => {
+                let err = exec_restart(framing);
+                eprintln!("agy-memory mcp-ui: in-place exec restart failed: {err}");
+            }
+            None => return Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -683,10 +873,10 @@ mod tests {
         assert_eq!(content["mimeType"], UI_RESOURCE_MIME);
         assert!(!content["text"].as_str().unwrap().is_empty());
 
-        // Tools list: open_memory_dashboard + 11 app-only ui_* tools.
+        // Tools list: open_memory_dashboard + 12 app-only ui_* tools.
         let tlist = handle_jsonrpc_message(&ctx, &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})).unwrap();
         let tools = tlist["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
 
         let open = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
         assert_eq!(open["_meta"]["ui"]["resourceUri"], UI_RESOURCE_URI);
@@ -696,10 +886,31 @@ mod tests {
         );
 
         let app_tools: Vec<&Value> = tools.iter().filter(|t| t["name"].as_str().unwrap().starts_with("ui_")).collect();
-        assert_eq!(app_tools.len(), 11);
+        assert_eq!(app_tools.len(), 12);
         for t in app_tools {
             assert_eq!(t["_meta"]["ui"]["visibility"], json!(["app"]), "{}", t["name"]);
         }
+
+        // ui_get_config includes runtime binary status.
+        let cfg = handle_jsonrpc_message(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "ui_get_config", "arguments": {}}}),
+        )
+        .unwrap();
+        let runtime = &cfg["result"]["structuredContent"]["runtime"];
+        assert_eq!(runtime["running_version"], SERVER_VERSION);
+        assert!(runtime["binary_stale"].is_boolean());
+
+        // ui_restart_server requests an in-place exec restart after replying.
+        let (restart_resp, action) = handle_jsonrpc_message_with_action(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "ui_restart_server", "arguments": {}}}),
+        );
+        let restart_val = restart_resp.unwrap();
+        assert_eq!(action, PostResponseAction::ExecRestart);
+        assert_eq!(restart_val["result"]["structuredContent"]["ok"], true);
+        assert_eq!(restart_val["result"]["structuredContent"]["restarting"], true);
+        assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
     }
 
     #[test]

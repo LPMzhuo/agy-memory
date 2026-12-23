@@ -68,6 +68,7 @@ class AgyMemoryApp {
   private updateCheck: UpdateCheckResult | null = null;
   private checkingUpdate = false;
   private updatingTarget: 'agy_memory' | 'engram' | null = null;
+  private restartingServer = false;
 
   // DOM slots
   private rootEl: HTMLElement | null = null;
@@ -232,6 +233,9 @@ class AgyMemoryApp {
       },
       onApplyUpdate: async (target, channel) => {
         await this.applyUpdate(target, channel);
+      },
+      onRestartServer: async () => {
+        await this.restartServer();
       },
       onResetDefaults: () => {
         this.toast.show('已填入默认配置，请点击「保存配置」写入磁盘', 'info', 2800);
@@ -422,6 +426,7 @@ class AgyMemoryApp {
       updateCheck: this.updateCheck,
       checkingUpdate: this.checkingUpdate,
       updatingTarget: this.updatingTarget,
+      restarting: this.restartingServer,
     });
   }
 
@@ -892,11 +897,42 @@ class AgyMemoryApp {
       this.toast.show(res.message, res.ok ? 'success' : 'error', 5500);
       if (res.ok && res.updated) {
         void this.checkForUpdates(channel);
+        if (target === 'agy_memory') {
+          void this.loadConfig(false);
+        }
       }
     } catch (err) {
       this.updatingTarget = null;
       if (this.activeTab === 'config') this.renderActiveTab();
       this.toast.show(`更新失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5500);
+    }
+  }
+
+  private async restartServer(): Promise<void> {
+    this.restartingServer = true;
+    if (this.activeTab === 'config') this.renderActiveTab();
+    try {
+      const res = await this.bridge.restartServer();
+      if (!res.ok) {
+        this.restartingServer = false;
+        if (this.activeTab === 'config') this.renderActiveTab();
+        this.toast.show(res.message || '重启后端服务失败', 'error', 5000);
+        return;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+      await this.loadConfig(false);
+      this.restartingServer = false;
+      if (this.activeTab === 'config') this.renderActiveTab();
+      const ver = this.configRes?.runtime?.running_version ?? res.running_version;
+      this.toast.show(
+        `已原地热重启后端服务 (v${ver})。若界面或工具列表有更新，请重开面板或刷新插件。`,
+        'success',
+        5500,
+      );
+    } catch (err) {
+      this.restartingServer = false;
+      if (this.activeTab === 'config') this.renderActiveTab();
+      this.toast.show(`重启失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5500);
     }
   }
 }
